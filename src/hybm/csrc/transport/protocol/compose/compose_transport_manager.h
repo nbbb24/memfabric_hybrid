@@ -85,6 +85,9 @@ public:
 
     Result WriteRemoteBatchAsync(uint32_t rankId, const CopyDescriptor &descriptor) override;
 
+    int32_t PrepareDeviceGather(const hybm_device_gather_layout &layout) override;
+    int32_t DeviceGather(const hybm_device_gather_params &params) override;
+
     int32_t PrepareDeviceCopy(uint32_t rankId, uint64_t poolBase, uint64_t poolSize) override;
     int32_t DeviceCopy(const hybm_device_copy_params &params) override;
 

@@ -283,7 +283,7 @@ typedef struct {
 |storeUrl|SHARED场景下共享池建立时的显式config store地址（如`tcp://127.0.0.1:8500`），同组各rank需保持一致；为空时先读取ASCEND_MF_STORE_URL，再在单机配置下推导端口|
 |flags|可选标志，默认0；OFFLOAD_FLAG_GIANT_PAGE仅适用于LOCAL + MTE|
 |localWorldSize|本机rank数；0表示worldSize，必须整除worldSize|
-|executor|拷贝执行方式，默认OFFLOAD_EXECUTOR_MTE；LOCAL AICPU支持A3/A5，SHARED AICPU支持A2|
+|executor|拷贝执行方式，默认OFFLOAD_EXECUTOR_MTE；LOCAL AICPU支持A3/A5，SHARED AICPU支持A2 RDMA及A5 URMA Engram|
 
 LOCAL/SHARED 不设置 executor 时默认使用 MTE。
 

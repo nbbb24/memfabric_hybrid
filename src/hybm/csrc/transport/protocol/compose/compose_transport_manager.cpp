@@ -635,6 +635,26 @@ Result ComposeTransportManager::ReadRemoteAsync(uint32_t rankId, uint64_t lAddr,
     return BM_ERROR;
 }
 
+int32_t ComposeTransportManager::PrepareDeviceGather(const hybm_device_gather_layout &layout)
+{
+    const auto manager = FindTransport(HYBM_DOP_TYPE_DEVICE_URMA);
+    if (manager == nullptr) {
+        BM_LOG_ERROR("PrepareDeviceGather: device URMA transport is not initialized");
+        return BM_NOT_INITIALIZED;
+    }
+    return manager->PrepareDeviceGather(layout);
+}
+
+int32_t ComposeTransportManager::DeviceGather(const hybm_device_gather_params &params)
+{
+    const auto manager = FindTransport(HYBM_DOP_TYPE_DEVICE_URMA);
+    if (manager == nullptr) {
+        BM_LOG_ERROR("DeviceGather: device URMA transport is not initialized");
+        return BM_NOT_INITIALIZED;
+    }
+    return manager->DeviceGather(params);
+}
+
 int32_t ComposeTransportManager::PrepareDeviceCopy(uint32_t rankId, uint64_t poolBase, uint64_t poolSize)
 {
     auto manager = FindTransport(HYBM_DOP_TYPE_DEVICE_URMA);

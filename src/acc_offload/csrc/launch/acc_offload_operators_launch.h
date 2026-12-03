@@ -16,4 +16,13 @@ struct AccOffloadAicpuParam {
 
 using AccOffloadAicpuCallback = int32_t (*)(const AccOffloadAicpuParam &, void *stream);
 
+struct AccOffloadAicpuGatherParam {
+    void *entity;
+    uint64_t destination;
+    const int64_t *ids;
+    const uint32_t *count;
+};
+
+using AccOffloadAicpuGatherCallback = int32_t (*)(const AccOffloadAicpuGatherParam &, void *stream);
+
 #endif

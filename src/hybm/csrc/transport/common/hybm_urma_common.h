@@ -70,10 +70,11 @@ struct UrmaEndpointDesc {
 };
 
 // Host endpoints use a separate wire version; the existing v2 device layout stays unchanged.
-constexpr uint16_t URMA_HOST_PRIVATE_DATA_VERSION = 3U;
+constexpr uint16_t URMA_HOST_PRIVATE_DATA_VERSION = 4U;
 struct UrmaHostEndpointDesc {
     UrmaEndpointDesc endpoint{};
-    uint32_t hostId{0};
+    uint32_t hostId{UINT32_MAX};
+    uint32_t listenPort{0};
 };
 
 struct UrmaCommMem {

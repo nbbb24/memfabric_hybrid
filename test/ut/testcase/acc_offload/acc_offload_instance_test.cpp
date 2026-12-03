@@ -301,7 +301,7 @@ TEST_F(AccOffloadInstanceTest, SharedSelectionPreservesStoreUrlExclusivity)
 namespace {
 struct AicpuImport {
     hybm_entity_t entity;
-    const uint8_t *descriptor;
+    uint8_t descriptor;
     uint32_t flags;
 };
 
@@ -327,16 +327,17 @@ protected:
         MOCKER(hybm_export)
             .stubs()
             .will(invoke(+[](hybm_entity_t entity, hybm_mem_slice_t slice, uint32_t flags, hybm_exchange_info *info) {
+                uint8_t descriptor = gAicpuDescriptors[2];
                 if (slice != nullptr) {
                     EXPECT_EQ(entity, gPools[0].data());
                     EXPECT_EQ(slice, entity);
                     EXPECT_EQ(flags, 0U);
-                    info->desc = &gAicpuDescriptors[2];
                 } else {
                     EXPECT_EQ(flags, HYBM_FLAG_EXPORT_ENTITY);
                     EXPECT_TRUE(entity == gPools[0].data() || entity == gPools[1].data());
-                    info->desc = &gAicpuDescriptors[entity == gPools[0].data() ? 0 : 1];
+                    descriptor = gAicpuDescriptors[entity == gPools[0].data() ? 0 : 1];
                 }
+                info->desc = new uint8_t[1]{descriptor};
                 info->descLen = 1U;
                 return OFFLOAD_OK;
             }));
@@ -351,7 +352,7 @@ protected:
                 if (flags == 0U) {
                     EXPECT_EQ(gAicpuConnections.size(), 2U);
                 }
-                gAicpuImports.push_back({entity, info->desc, flags});
+                gAicpuImports.push_back({entity, info->desc[0], flags});
                 return OFFLOAD_OK;
             }));
         MOCKER(hybm_transport_connect)
@@ -426,4 +427,112 @@ TEST_F(AccOffloadAicpuInstanceTest, Ascend910CKeepsTheSingleEntitySdmaFlow)
     EXPECT_EQ(gDestroyed, (std::vector<hybm_entity_t>{host}));
     EXPECT_EQ(gUninitCount, 1U);
     EXPECT_EQ(gLaunchCleanupCount, 1U);
+}
+
+class SharedA5EngramTest : public AccOffloadAicpuInstanceTest {
+protected:
+    void SetUp() override
+    {
+        AccOffloadAicpuInstanceTest::SetUp();
+        config_.scene = OFFLOAD_SCENE_SHARED;
+        std::copy_n(STORE_URL, sizeof(STORE_URL), config_.storeUrl);
+        using ock::mf::AscendApiImpl;
+        using ock::mf::AscendSocType;
+        MOCKER_CPP(&AscendApiImpl::GetSocName, AscendSocType(*)(AscendApiImpl *))
+            .stubs()
+            .will(returnValue(AscendSocType::ASCEND_950));
+        MOCKER_CPP(&AscendApiImpl::GetCurrentContext, int32_t(*)(AscendApiImpl *, void **))
+            .stubs()
+            .will(invoke(+[](AscendApiImpl *, void **context) {
+                *context = gPools.data();
+                return BM_OK;
+            }));
+        MOCKER_CPP(&AscendApiImpl::SetCurrentContext, int32_t(*)(AscendApiImpl *, void *))
+            .stubs()
+            .with(any(), eq(static_cast<void *>(gPools.data())))
+            .will(returnValue(BM_OK));
+        MOCKER(hybm_mmap).expects(once()).with(eq(device), eq(0U)).will(returnValue(BM_OK));
+    }
+
+    void TearDown() override
+    {
+        AccOffloadLaunchApi::pAccOffloadAicpuGatherLaunch = savedGatherLaunch;
+        AccOffloadAicpuInstanceTest::TearDown();
+    }
+
+    hybm_entity_t host = gPools[0].data();
+    hybm_entity_t device = gPools[1].data();
+    AccOffloadAicpuGatherLaunchFunc savedGatherLaunch = AccOffloadLaunchApi::pAccOffloadAicpuGatherLaunch;
+};
+
+TEST_F(SharedA5EngramTest, ConnectsHostAndDeviceAndImportsTheWeightShard)
+{
+    AccOffloadEntryManager pool;
+    ASSERT_EQ(pool.Initialize(config_), OFFLOAD_OK);
+    ASSERT_EQ(gCreatedOptions.size(), 2U);
+    const auto &deviceOptions = gCreatedOptions[0];
+    const auto &hostOptions = gCreatedOptions[1];
+    EXPECT_EQ(deviceOptions.bmDataOpType, HYBM_DOP_TYPE_DEVICE_URMA);
+    EXPECT_EQ(deviceOptions.rankId, 1U);
+    EXPECT_EQ(deviceOptions.rankCount, 2U);
+    EXPECT_EQ(deviceOptions.hostVASpace, 0U);
+    EXPECT_EQ(hostOptions.bmDataOpType, HYBM_DOP_TYPE_HOST_URMA);
+    EXPECT_EQ(hostOptions.rankId, 0U);
+    EXPECT_EQ(hostOptions.rankCount, 2U);
+    EXPECT_EQ(hostOptions.hostVASpace, POOL_SIZE);
+    ASSERT_EQ(gAicpuImports.size(), 3U);
+    EXPECT_EQ(gAicpuImports[0].entity, host);
+    EXPECT_EQ(gAicpuImports[0].descriptor, gAicpuDescriptors[1]);
+    EXPECT_EQ(gAicpuImports[1].entity, device);
+    EXPECT_EQ(gAicpuImports[1].descriptor, gAicpuDescriptors[0]);
+    EXPECT_EQ(gAicpuImports[2].entity, device);
+    EXPECT_EQ(gAicpuImports[2].descriptor, gAicpuDescriptors[2]);
+    EXPECT_EQ(gAicpuImports[2].flags, 0U);
+    const auto hostConnection = std::make_pair(host, 1U);
+    const auto deviceConnection = std::make_pair(device, 0U);
+    EXPECT_EQ(std::count(gAicpuConnections.begin(), gAicpuConnections.end(), hostConnection), 1);
+    EXPECT_EQ(std::count(gAicpuConnections.begin(), gAicpuConnections.end(), deviceConnection), 1);
+    EXPECT_EQ(pool.MallocHost(BLOCK_SIZE), host);
+    pool.UnInitialize();
+    EXPECT_EQ(gDestroyed, (std::vector<hybm_entity_t>{device, host}));
+}
+
+TEST_F(SharedA5EngramTest, RegistersWeightTableAndSubmitsGatherOnTheCallerStream)
+{
+    static constexpr uint32_t entryBytes = sizeof(uint32_t);
+    static constexpr uint32_t rowsPerSlot = 8U;
+    AccOffloadEntryManager pool;
+    ASSERT_EQ(pool.Initialize(config_), OFFLOAD_OK);
+    MOCKER(hybm_prepare_device_gather)
+        .expects(once())
+        .with(eq(device), any())
+        .will(invoke(+[](hybm_entity_t, const hybm_device_gather_layout *layout) {
+            EXPECT_EQ(layout->peerCount, 1U);
+            EXPECT_EQ(layout->entryBytes, entryBytes);
+            EXPECT_EQ(layout->rowsPerPeer, rowsPerSlot);
+            EXPECT_EQ(layout->peers[0].rankId, 0U);
+            EXPECT_EQ(layout->peers[0].poolBase, reinterpret_cast<uint64_t>(gPools[0].data()));
+            EXPECT_EQ(layout->peers[0].poolSize, POOL_SIZE);
+            return OFFLOAD_OK;
+        }));
+    ASSERT_EQ(pool.RegisterEntryTable(entryBytes, rowsPerSlot), OFFLOAD_OK);
+
+    int64_t ids[] = {5, 1};
+    uint32_t count = 2;
+    uint32_t output[2]{};
+    MOCKER(hybm_register_local_memory)
+        .expects(once())
+        .with(eq(device), eq<const void *>(output), eq(uint64_t{sizeof(output)}), eq(0U))
+        .will(returnValue(static_cast<hybm_mem_slice_t>(output)));
+    ASSERT_EQ(pool.RegisterMemory(output, sizeof(output)), OFFLOAD_OK);
+    static int stream;
+    AccOffloadLaunchApi::pAccOffloadAicpuGatherLaunch = [](auto callback, const auto &param, uint8_t deviceId) {
+        EXPECT_EQ(deviceId, TEST_DEVICE);
+        EXPECT_EQ(callback(param, &stream), OFFLOAD_OK);
+    };
+    const hybm_device_gather_params expected{reinterpret_cast<uint64_t>(output), ids, &count, &stream};
+    MOCKER(hybm_data_device_gather).expects(once()).with(eq(device), mirror(&expected)).will(returnValue(OFFLOAD_OK));
+    EXPECT_EQ(pool.EntryGather(expected.destination, reinterpret_cast<uint64_t>(ids),
+                               reinterpret_cast<uint64_t>(&count), TEST_DEVICE),
+              OFFLOAD_OK);
 }

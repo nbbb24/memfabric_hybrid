@@ -72,12 +72,14 @@ typedef struct {
                                                  (e.g. "tcp://127.0.0.1:8500", "etcd://...", "reg://...").
                                                  Resolution order: this field > ASCEND_MF_STORE_URL env
                                                  > derived loopback port 8500 + deviceId / localWorldSize
-                                                 (single machine only). */
+                                                 (single machine only; A5 SHARED AICPU with multiple ranks
+                                                 requires an explicit field or environment URL). */
     uint32_t flags;          /* optional flags, see OFFLOAD_FLAG_xxx; 0 by default */
     uint32_t localWorldSize; /* ranks of this machine within the pool (SHARED scene); 0 = worldSize
                                                  (single machine, backward compatible). Must divide worldSize;
                                                  all ranks of one pool must report the same value. A
-                                                 multi-machine pool (< worldSize) supports A3 MTE or A2 AICPU;
+                                                 multi-machine pool (< worldSize) supports A3 MTE, A2 AICPU,
+                                                 or A5 AICPU within one UB domain using UBC_CTP.
                                                  A2 AICPU requires at least two local ranks. */
     offload_executor_t executor = OFFLOAD_EXECUTOR_MTE;
 } offload_config_t;
@@ -90,12 +92,14 @@ typedef struct {
  *
  * SHARED scene per-rank size semantics: every rank of one pool MUST pass the
  * same reserveSize (slot virtual size / whole-pool GVA stride — validated at
- * init), while allocSize (each rank's local physical DRAM) MAY differ across
+ * init for MTE/A2), while allocSize (each rank's local physical DRAM) MAY differ across
  * ranks: some scenarios allocate unequal per-rank sizes, others need every
  * rank equal. Equality of allocSize is NOT validated — a scenario that
  * requires equal allocations must guarantee it on the caller side. Per rank,
  * allocSize must be <= reserveSize; offload_malloc hands out addresses only
  * within this rank's allocSize span.
+ * A5 SHARED AICPU uses per-contributor addresses rather than a contiguous device mapping.
+ * It requires an explicit store for multiple ranks and one instance per process with serial execution.
  *
  * @param config  [in] Init config, see offload_config_t.
  * @return 0 on success, non-zero error code on failure.
@@ -141,7 +145,7 @@ void offload_free(uint64_t ptr, uint64_t flags);
  * equals the malloc address. AIV operators (sparse_copy etc.) must use the DVA.
  * LOCAL AICPU returns the host address on A3 and an independent device mapping on A5 for application MTE access.
  * Its sparse_copy still uses the original host pool address.
- * SHARED AICPU returns the pool GVA used by the transport, not an MTE device mapping.
+ * SHARED AICPU supports entry gather and does not support get_dva.
  *
  * @param hostPtr  [in] Address returned by offload malloc (or an interior address of it).
  * @param dvaPtr   [out] Device virtual address corresponding to the input address.
@@ -170,8 +174,9 @@ int32_t offload_get_mapped_pool(uint64_t *base, uint64_t *rankStride);
  * must refer to contiguous arrays/scalars on the selected NPU. The caller guarantees that
  * count <= array capacity and count <= 65536. Serialize submissions on each pool and keep
  * metadata, payloads and the pool alive until all referencing graphs are destroyed.
- * SHARED AICPU resolves endpoints through registered pool and external memory regions;
+ * A2 SHARED AICPU resolves endpoints through registered pool and external memory regions;
  * register external NPU buffers before capture and use one execution stream per instance.
+ * A5 SHARED AICPU uses entry_gather; sparse_copy remains available through LOCAL AICPU.
  * An invalid entry stops the AICPU batch. Copies already submitted to the transport may have completed.
  *
  * @param srcPtr            [in] Array of source addresses.
@@ -193,9 +198,12 @@ int32_t offload_sparse_copy(uint64_t srcPtr, uint64_t dstPtr, uint64_t lenPtr, u
  * same-width tables fold their per-segment offsets into the id space. The
  * layout must be SYMMETRIC across ranks (same entryBytes/rowsPerSlot, grid
  * starting at every slot start), which lets the kernel resolve any row on any
- * rank from the row id alone. On a SHARED pool whose ranks pass different
- * allocSize values the grid must fit EVERY rank's allocated span (each rank
- * validates it against its own allocSize here). The layout is validated once
+ * rank from the row id alone. The caller must keep the grid within each contributing
+ * rank's allocated span. Non-contributing ranks leave holes in the id space.
+ * A5 SHARED AICPU validates every contributor's actual pool size, retains original
+ * business rank ids, and performs a collective readiness barrier. Allocate weights
+ * from each contributor's pool start; do not free them after table preparation.
+ * MTE/A2 validate the grid against the reserved slot size. The layout is validated once
  * here: row pitch in (0, OFFLOAD_ENTRY_GATHER_MAX_ENTRY_BYTES], grid fits one
  * slot. Register after offload_init and before the first gather; cleared by
  * offload_uninit.
@@ -216,7 +224,11 @@ int32_t offload_register_entry_table(uint32_t entryBytes, uint32_t rowsPerSlot);
  * is a device address: the entry count is read by the kernel from the device
  * memory at countPtr, so no host scalar is baked into the launch and
  * stream/graph capture replays with the count the caller last wrote (any
- * uint32 count; 0 gathers nothing).
+ * uint32 count; 0 gathers nothing). A5 SHARED AICPU requires output HBM registered
+ * before capture and serial execution of calls and graph replays. Its single kernel
+ * reads the uint32 count at execution time and submits batches through HCOMM queue backpressure.
+ * The caller supplies at least count IDs and count * entryBytes of output space.
+ * Keep all buffers alive until execution completes, destroy graphs before teardown.
  *
  * @param dstPtr   [in] Device address of the packed destination window; must be
  *                     entryBytes-aligned and hold room for count * entryBytes bytes.

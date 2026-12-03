@@ -239,7 +239,8 @@ void RecordUrmaIoMetrics(const std::vector<HcommBatchTransferDesc> &transferDesc
 
 // Returns BM_INVALID_PARAM on magic/version/payloadLen/capacity mismatch.
 Result ParsePrivateDataToEndpointDesc(const TransportPrivateData &privateData, const int32_t localId,
-                                      UrmaEndpointDesc &outDesc, bool strict = false, uint32_t *hostId = nullptr)
+                                      UrmaEndpointDesc &outDesc, bool strict = false,
+                                      UrmaHostEndpointDesc *host = nullptr)
 {
     constexpr size_t headerSize = sizeof(UrmaPrivateDataDesc);
     const uint8_t *raw = privateData.key.ByteData();
@@ -254,20 +255,18 @@ Result ParsePrivateDataToEndpointDesc(const TransportPrivateData &privateData, c
                      << std::hex << header.magic << " expected: 0x" << URMA_PRIVATE_DATA_MAGIC);
         return BM_INVALID_PARAM;
     }
-    if (header.version == URMA_HOST_PRIVATE_DATA_VERSION && hostId != nullptr) {
+    if (header.version == URMA_HOST_PRIVATE_DATA_VERSION && host != nullptr) {
         if (header.payloadLen != sizeof(UrmaHostEndpointDesc) ||
             privateData.key.ByteSize() < headerSize + sizeof(UrmaHostEndpointDesc)) {
             BM_LOG_ERROR("device_urma invalid host endpoint payload, bytes: " << header.payloadLen);
             return BM_INVALID_PARAM;
         }
-        UrmaHostEndpointDesc host{};
-        std::memcpy(&host, raw + headerSize, sizeof(host));
-        if (host.hostId == UINT32_MAX) {
-            BM_LOG_ERROR("device_urma invalid host endpoint id: " << host.hostId);
+        std::memcpy(host, raw + headerSize, sizeof(*host));
+        if (host->hostId == UINT32_MAX || host->listenPort == 0 || host->listenPort > UINT16_MAX) {
+            BM_LOG_ERROR("device_urma invalid host endpoint, id: " << host->hostId << " port: " << host->listenPort);
             return BM_INVALID_PARAM;
         }
-        outDesc = host.endpoint;
-        *hostId = host.hostId;
+        outDesc = host->endpoint;
         return BM_OK;
     }
     if (header.version != URMA_PRIVATE_DATA_VERSION) {
@@ -1206,6 +1205,10 @@ void DeviceUrmaTransportManager::ReleaseNotifyResource(NotifyResource &resource)
 Result DeviceUrmaTransportManager::CloseDeviceCleanupResourcesLocked()
 {
     CleanupDeviceCopyResourcesLocked();
+    if (gather_ != nullptr) {
+        ReleaseGatherResources(*gather_);
+        gather_.reset();
+    }
     for (auto it = remoteRanks_.begin(); it != remoteRanks_.end();) {
         auto ret = CleanupPeerRankState(it->second, it->first);
         if (ret != BM_OK && standalone_) {
@@ -2021,10 +2024,10 @@ Result DeviceUrmaTransportManager::Prepare(const HybmTransPrepareOptions &option
         UrmaEndpointDesc peerDesc{};
         int32_t localId = -1;
         topoManager_.GetLocalId(localId);
-        uint32_t hostId = UINT32_MAX;
+        UrmaHostEndpointDesc host{};
         auto ret =
             ParsePrivateDataToEndpointDesc(item.second.privateData, localId, peerDesc, standalone_,
-                                           !standalone_ && options_.scene == HYBM_SCENE_OFFLOAD ? &hostId : nullptr);
+                                           !standalone_ && options_.scene == HYBM_SCENE_OFFLOAD ? &host : nullptr);
         if (ret != BM_OK) {
             BM_LOG_ERROR("device_urma Prepare failed to parse peer endpoint desc, peer: " << peerRank);
             RollbackPendingPrepareResourcesLocked(pendingCreatedPeerRanks);
@@ -2034,10 +2037,11 @@ Result DeviceUrmaTransportManager::Prepare(const HybmTransPrepareOptions &option
         // 2. Idempotency: if thread and channel already exist, compare with stored remoteEndpointDesc.
         //    If unchanged → skip resource creation; if changed → reject (no hot-replace).
         if (state.channel != 0 && state.thread != 0) {
-            if (state.remoteHostId != hostId ||
+            if (state.remoteHostId != host.hostId ||
+                (host.hostId != UINT32_MAX && state.channelDesc.port != host.listenPort) ||
                 std::memcmp(&state.remoteEndpointDesc, &peerDesc, sizeof(UrmaEndpointDesc)) != 0) {
-                BM_LOG_ERROR(
-                    "device_urma Prepare peer endpoint desc changed but hot-replace not supported, peer: " << peerRank);
+                BM_LOG_ERROR("device_urma Prepare peer endpoint desc changed but hot-replace not supported, peer: "
+                             << peerRank << " oldPort: " << state.channelDesc.port << " newPort: " << host.listenPort);
                 RollbackPendingPrepareResourcesLocked(pendingCreatedPeerRanks);
                 return BM_INVALID_PARAM;
             }
@@ -2045,10 +2049,10 @@ Result DeviceUrmaTransportManager::Prepare(const HybmTransPrepareOptions &option
         } else {
             // 3. Convert peer UrmaEndpointDesc → HCOMM EndpointDesc for HcommChannelDesc.remoteEndpoint
             EndpointDesc hcommRemoteEndpoint = ToHcommEndpointDesc(peerDesc);
-            if (hostId != UINT32_MAX) {
+            if (host.hostId != UINT32_MAX) {
                 hcommRemoteEndpoint.loc = {};
                 hcommRemoteEndpoint.loc.locType = ENDPOINT_LOC_TYPE_HOST;
-                hcommRemoteEndpoint.loc.host.id = hostId;
+                hcommRemoteEndpoint.loc.host.id = host.hostId;
             }
 
             // 4. Build a single HcommChannelDesc for this peer
@@ -2058,6 +2062,8 @@ Result DeviceUrmaTransportManager::Prepare(const HybmTransPrepareOptions &option
             if (standalone_) {
                 channelDesc.role = passive_ ? HCOMM_SOCKET_ROLE_SERVER : HCOMM_SOCKET_ROLE_CLIENT;
                 channelDesc.port = channelPort;
+            } else if (host.hostId != UINT32_MAX) {
+                channelDesc.port = static_cast<uint16_t>(host.listenPort);
             }
             channelDesc.remoteEndpoint = hcommRemoteEndpoint;
             channelDesc.notifyNum = HCOMM_NORMAL_NOTIFY_NUM;
@@ -2121,7 +2127,7 @@ Result DeviceUrmaTransportManager::Prepare(const HybmTransPrepareOptions &option
 
             // 7. Persist new resources to state
             state.remoteEndpointDesc = peerDesc;
-            state.remoteHostId = hostId;
+            state.remoteHostId = host.hostId;
             state.hasEndpointDesc = true;
             state.thread = threadHandle;
             state.channelDesc = channelDesc;
@@ -3463,15 +3469,15 @@ Result DeviceUrmaTransportManager::PrepareDeviceCopy(uint32_t rankId, uint64_t p
     if (ret != BM_OK) {
         return ret;
     }
-    ret = VendorApi::Api()->BinaryGetFunction(deviceKernelHandle_, "HybmUrmaDeviceCopy", &deviceCopyFunc_);
-    if (ret != BM_OK || deviceCopyFunc_ == nullptr) {
+    auto resources = std::make_unique<UrmaDeviceCopyResources>();
+    auto rollback =
+        make_scope_guard(resources.get(), [this](UrmaDeviceCopyResources *res) { ReleaseDeviceCopyResources(*res); });
+    ret = VendorApi::Api()->BinaryGetFunction(deviceKernelHandle_, "HybmUrmaDeviceCopy", &resources->function);
+    if (ret != BM_OK || resources->function == nullptr) {
         BM_LOG_ERROR("HybmUrmaDeviceCopy unavailable, reinstall the AICPU package, ret: " << ret);
         return ret != BM_OK ? ret : BM_DL_FUNCTION_FAILED;
     }
 
-    auto resources = std::make_unique<UrmaDeviceCopyResources>();
-    auto rollback =
-        make_scope_guard(resources.get(), [this](UrmaDeviceCopyResources *res) { ReleaseDeviceCopyResources(*res); });
     auto &ctx = resources->hostContext;
     ctx.capacity = HCOMM_BATCH_TRANSFER_MAX_DESC_NUM;
     ctx.maxRecords = HYBM_DEVICE_COPY_MAX_RECORDS;
@@ -3526,7 +3532,7 @@ Result DeviceUrmaTransportManager::DeviceCopy(const hybm_device_copy_params &par
     auto &resources = *deviceCopy_;
     HybmUrmaDeviceCopyArgs args{resources.deviceContext, params.srcPtrs, params.dstPtrs, params.lenPtrs,
                                 params.sizePtr};
-    auto ret = LaunchAicpuKernel(deviceCopyFunc_, params.stream, &args, sizeof(args));
+    auto ret = LaunchAicpuKernel(resources.function, params.stream, &args, sizeof(args));
     if (ret == BM_OK) {
         ret =
             VendorApi::Api()->WaitAndResetNotify(resources.notify->notify, params.stream, HYBM_DEVICE_KERNEL_TIMEOUT_S);
@@ -3558,7 +3564,218 @@ void DeviceUrmaTransportManager::CleanupDeviceCopyResourcesLocked()
         ReleaseDeviceCopyResources(*deviceCopy_);
         deviceCopy_.reset();
     }
-    deviceCopyFunc_ = nullptr;
+}
+
+Result DeviceUrmaTransportManager::PrepareGatherPeer(const hybm_device_gather_peer &input, UrmaGatherPeer &peer,
+                                                     NotifyResource *&notify)
+{
+    const auto rank = remoteRanks_.find(input.rankId);
+    const RemoteRegistration *region = nullptr;
+    auto ret = FindRemoteRegistrationLocked(input.rankId, input.poolBase, input.poolSize, &region);
+    if (ret != BM_OK || rank == remoteRanks_.end() || rank->second.channel == 0 || rank->second.thread == 0 ||
+        rank->second.remoteFlagAddr == 0 || IsRankFaulted(input.rankId)) {
+        BM_LOG_ERROR("gather contributor is not ready, rank: " << input.rankId << " ret: " << ret);
+        return BM_NOT_CONNECTED;
+    }
+    if (region->view.addr == 0) {
+        BM_LOG_ERROR("gather imported address is null, rank: " << input.rankId);
+        return BM_INVALID_PARAM;
+    }
+    ret = AcquireNotifyResource(notify);
+    if (ret != BM_OK) {
+        BM_LOG_ERROR("gather notify allocation failed, rank: " << input.rankId << " ret: " << ret);
+        return ret;
+    }
+    if (rank->second.remoteFlagSize < notify->notifyLen) {
+        BM_LOG_ERROR("gather completion flag too small, rank: " << input.rankId);
+        ReleaseNotifyResource(*notify);
+        notify = nullptr;
+        return BM_INVALID_PARAM;
+    }
+    peer = {input.rankId, region->view.addr + (input.poolBase - region->addr), rank->second.thread,
+            rank->second.channel,
+            BuildTransferDesc(notify->notifyAddr, rank->second.remoteFlagAddr, notify->notifyLen, true)};
+    return BM_OK;
+}
+
+Result DeviceUrmaTransportManager::AllocateGatherStorage(const hybm_device_gather_layout &layout,
+                                                         const std::vector<UrmaGatherPeer> &peers,
+                                                         UrmaGatherResources &resources)
+{
+    size_t bytes = 0;
+    auto reserve = [&bytes](size_t size) {
+        constexpr size_t alignment = 64;
+        const auto offset = bytes;
+        bytes += (size + alignment - 1) & ~(alignment - 1);
+        return offset;
+    };
+    const auto contextOffset = reserve(sizeof(HybmUrmaGatherContext));
+    const auto basesOffset = reserve(peers.size() * sizeof(uint64_t));
+    const auto ranksOffset = reserve(peers.size() * sizeof(uint32_t));
+    const auto threadsOffset = reserve(peers.size() * sizeof(HcommThreadHandle));
+    const auto channelsOffset = reserve(peers.size() * sizeof(HcommChannelHandle));
+    const auto markersOffset = reserve(peers.size() * sizeof(HcommBatchTransferDesc));
+    const auto countsOffset = reserve(peers.size() * sizeof(uint32_t));
+    const auto startsOffset = reserve(peers.size() * sizeof(uint32_t));
+    const auto cursorsOffset = reserve(peers.size() * sizeof(uint32_t));
+    const auto descriptorsOffset = reserve(HCOMM_BATCH_TRANSFER_MAX_DESC_NUM * sizeof(HcommBatchTransferDesc));
+    auto ret = VendorApi::Api()->Malloc(&resources.deviceAllocation, bytes, 0);
+    if (ret != BM_OK || resources.deviceAllocation == nullptr) {
+        BM_LOG_ERROR("gather workspace allocation failed, bytes: " << bytes << " ret: " << ret);
+        return ret == BM_OK ? BM_MALLOC_FAILED : ret;
+    }
+    auto *base = static_cast<uint8_t *>(resources.deviceAllocation);
+    resources.deviceContext = reinterpret_cast<HybmUrmaGatherContext *>(base + contextOffset);
+    HybmUrmaGatherContext ctx{};
+    ctx.entryBytes = layout.entryBytes;
+    ctx.rowsPerPeer = layout.rowsPerPeer;
+    ctx.importedBases = reinterpret_cast<uint64_t *>(base + basesOffset);
+    ctx.peerBytes = countsOffset - basesOffset;
+    ctx.cursors = reinterpret_cast<uint32_t *>(base + cursorsOffset);
+    ctx.batch = {layout.peerCount,
+                 reinterpret_cast<uint32_t *>(base + ranksOffset),
+                 reinterpret_cast<uint32_t *>(base + startsOffset),
+                 reinterpret_cast<uint32_t *>(base + countsOffset),
+                 reinterpret_cast<HcommThreadHandle *>(base + threadsOffset),
+                 reinterpret_cast<HcommChannelHandle *>(base + channelsOffset),
+                 0,
+                 reinterpret_cast<HcommBatchTransferDesc *>(base + descriptorsOffset),
+                 reinterpret_cast<HcommBatchTransferDesc *>(base + markersOffset),
+                 0U,
+                 0U};
+    std::vector<uint8_t> metadata(descriptorsOffset, 0);
+    std::memcpy(metadata.data() + contextOffset, &ctx, sizeof(ctx));
+    for (size_t i = 0; i < peers.size(); ++i) {
+        const auto &peer = peers[i];
+        std::memcpy(metadata.data() + basesOffset + i * sizeof(peer.importedBase), &peer.importedBase,
+                    sizeof(peer.importedBase));
+        std::memcpy(metadata.data() + ranksOffset + i * sizeof(peer.rankId), &peer.rankId, sizeof(peer.rankId));
+        std::memcpy(metadata.data() + threadsOffset + i * sizeof(peer.thread), &peer.thread, sizeof(peer.thread));
+        std::memcpy(metadata.data() + channelsOffset + i * sizeof(peer.channel), &peer.channel, sizeof(peer.channel));
+        std::memcpy(metadata.data() + markersOffset + i * sizeof(peer.marker), &peer.marker, sizeof(peer.marker));
+    }
+    ret = VendorApi::Api()->Memcpy(resources.deviceAllocation, bytes, metadata.data(), metadata.size(),
+                                   ACL_MEMCPY_HOST_TO_DEVICE);
+    if (ret != BM_OK) {
+        BM_LOG_ERROR("gather context upload failed, peers: " << layout.peerCount << " ret: " << ret);
+    }
+    return ret;
+}
+
+Result DeviceUrmaTransportManager::PrepareDeviceGather(const hybm_device_gather_layout &layout)
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (protocol_ != UrmaProtocol::UBC_CTP || standalone_ || passive_) {
+        BM_LOG_ERROR("gather requires direct UBC_CTP transport, protocol=" << protocol_ << " standalone=" << standalone_
+                                                                           << " passive=" << passive_);
+        return BM_NOT_SUPPORTED;
+    }
+    if (!opened_ || cleanupFailed_ || gather_ != nullptr) {
+        BM_LOG_ERROR("gather transport closed or already prepared, rank: " << rankId_);
+        return BM_ERROR;
+    }
+    auto ret = EnsureDeviceKernelLoadedLocked();
+    if (ret != BM_OK) {
+        return ret;
+    }
+    auto resources = std::make_unique<UrmaGatherResources>();
+    auto rollback =
+        make_scope_guard(resources.get(), [this](UrmaGatherResources *res) { ReleaseGatherResources(*res); });
+    ret = VendorApi::Api()->BinaryGetFunction(deviceKernelHandle_, "HybmUrmaEntryGather", &resources->function);
+    if (ret != BM_OK || resources->function == nullptr) {
+        BM_LOG_ERROR("HybmUrmaEntryGather unavailable, install matching AICPU package, ret: " << ret);
+        return ret == BM_OK ? BM_DL_FUNCTION_FAILED : ret;
+    }
+    std::vector<UrmaGatherPeer> peers;
+    peers.reserve(layout.peerCount);
+    resources->notifies.reserve(layout.peerCount);
+    resources->ranks.reserve(layout.peerCount);
+    for (uint32_t i = 0; i < layout.peerCount; ++i) {
+        UrmaGatherPeer peer{};
+        NotifyResource *notify = nullptr;
+        ret = PrepareGatherPeer(layout.peers[i], peer, notify);
+        if (ret != BM_OK) {
+            return ret;
+        }
+        resources->notifies.push_back(notify);
+        resources->ranks.push_back(peer.rankId);
+        peers.push_back(peer);
+    }
+    ret = AllocateGatherStorage(layout, peers, *resources);
+    if (ret != BM_OK) {
+        return ret;
+    }
+    rollback.release();
+    gather_ = std::move(resources);
+    return BM_OK;
+}
+
+Result DeviceUrmaTransportManager::DeviceGather(const hybm_device_gather_params &params)
+{
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    if (!opened_ || cleanupFailed_ || gather_ == nullptr || gather_->submissionFailed) {
+        BM_LOG_ERROR("entry gather resources unavailable, rank: " << rankId_);
+        return BM_NOT_INITIALIZED;
+    }
+    LocalRegistration buffer{};
+    const auto ret = FindLocalRegistrationLocked(params.destination, 1, &buffer);
+    if (ret != BM_OK) {
+        BM_LOG_ERROR("gather destination is not registered, destination=" << params.destination << " ret=" << ret);
+        return ret;
+    }
+    if ((buffer.mr.flags & REG_MR_FLAG_HBM) == 0) {
+        BM_LOG_ERROR("gather destination requires registered HBM, destination: " << params.destination);
+        return BM_INVALID_PARAM;
+    }
+    const auto destinationBytes = buffer.mr.size - (params.destination - buffer.mr.addr);
+    auto &resources = *gather_;
+    for (const auto rank : resources.ranks) {
+        if (IsRankFaulted(rank)) {
+            BM_LOG_ERROR("gather contributor has failed, rank: " << rank);
+            return BM_NOT_CONNECTED;
+        }
+    }
+    HybmUrmaGatherArgs args{resources.deviceContext, params.ids, params.count, params.destination, destinationBytes};
+    auto submitRet = SubmitGather(resources, params.stream, &args, sizeof(args));
+    if (submitRet != BM_OK) {
+        resources.submissionFailed = true;
+        BM_LOG_ERROR("gather launch failed, destination: " << params.destination << " ret: " << submitRet);
+    }
+    return submitRet;
+}
+
+Result DeviceUrmaTransportManager::SubmitGather(UrmaGatherResources &resources, void *stream, void *args,
+                                                size_t argsSize)
+{
+    auto ret = LaunchAicpuKernel(resources.function, stream, args, argsSize);
+    if (ret != BM_OK) {
+        return ret;
+    }
+    for (auto *notify : resources.notifies) {
+        ret = VendorApi::Api()->WaitAndResetNotify(notify->notify, stream, HYBM_DEVICE_KERNEL_TIMEOUT_S);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("URMA completion wait enqueue failed, rank: " << rankId_ << " stream: " << stream
+                                                                       << " ret: " << ret);
+            return ret;
+        }
+    }
+    return BM_OK;
+}
+
+void DeviceUrmaTransportManager::ReleaseGatherResources(UrmaGatherResources &resources)
+{
+    if (resources.deviceAllocation != nullptr) {
+        const auto ret = VendorApi::Api()->Free(resources.deviceAllocation);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("free URMA gather storage failed, ret: " << ret);
+        }
+    }
+    for (auto *notify : resources.notifies) {
+        if (notify != nullptr) {
+            ReleaseNotifyResource(*notify);
+        }
+    }
+    resources = {};
 }
 
 } // namespace device

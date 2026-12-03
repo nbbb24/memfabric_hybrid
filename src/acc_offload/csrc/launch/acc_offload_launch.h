@@ -47,11 +47,25 @@ using AccOffloadSparseCopySubmit = int32_t (*)(void *, uint64_t *, uint64_t *, u
 using AccOffloadTransportEntryGatherFunc = void (*)(AccOffloadSparseCopySubmit, void *, uint64_t, uint64_t, uint64_t,
                                                     uint32_t, uint64_t, uint64_t, uint32_t, uint32_t, uint8_t);
 
+using AccOffloadAicpuGatherLaunchFunc = void (*)(AccOffloadAicpuGatherCallback, const AccOffloadAicpuGatherParam &,
+                                                 uint8_t);
+
 class AccOffloadLaunchApi {
 public:
     static int32_t TryLoadLibrary();
     static void CleanupLibrary();
     static int32_t InitializeAicpu(uint16_t deviceId);
+
+    static int32_t AccOffloadAicpuGatherLaunch(AccOffloadAicpuGatherCallback callback,
+                                               const AccOffloadAicpuGatherParam &param, uint8_t deviceId)
+    {
+        if (pAccOffloadAicpuGatherLaunch == nullptr) {
+            return OFFLOAD_UNLOAD;
+        }
+
+        pAccOffloadAicpuGatherLaunch(callback, param, deviceId);
+        return OFFLOAD_OK;
+    }
 
     static inline int32_t AccOffloadAicpuLaunch(AccOffloadAicpuCallback callback, const AccOffloadAicpuParam &param,
                                                 uint8_t deviceId)
@@ -133,6 +147,7 @@ private:
 
     static AccOffloadSparseCopyFunc pAccOffloadSparseCopy;
     static AccOffloadAicpuLaunchFunc pAccOffloadAicpuLaunch;
+    static AccOffloadAicpuGatherLaunchFunc pAccOffloadAicpuGatherLaunch;
     static AccOffloadGroupPackCopyFunc pAccOffloadGroupPackCopy;
     static AccOffloadKvExchangeFunc pAccOffloadKvExchange;
     static AccOffloadEntryGatherFunc pAccOffloadEntryGather;

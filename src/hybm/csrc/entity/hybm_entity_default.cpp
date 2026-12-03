@@ -1364,6 +1364,24 @@ int32_t MemEntityDefault::BatchCopyData(hybm_batch_copy_params &params, hybm_dat
     return ret;
 }
 
+int32_t MemEntityDefault::PrepareDeviceGather(const hybm_device_gather_layout &layout) noexcept
+{
+    if (!initialized_ || transportManager_ == nullptr) {
+        BM_LOG_ERROR("PrepareDeviceGather: entity transport is not initialized, rank: " << options_.rankId);
+        return BM_NOT_INITIALIZED;
+    }
+    return transportManager_->PrepareDeviceGather(layout);
+}
+
+int32_t MemEntityDefault::DeviceGather(const hybm_device_gather_params &params) noexcept
+{
+    if (!initialized_ || transportManager_ == nullptr) {
+        BM_LOG_ERROR("DeviceGather: entity transport is not initialized, rank: " << options_.rankId);
+        return BM_NOT_INITIALIZED;
+    }
+    return transportManager_->DeviceGather(params);
+}
+
 int32_t MemEntityDefault::PrepareDeviceCopy(uint32_t rankId, uint64_t poolBase, uint64_t poolSize) noexcept
 {
     if (transportManager_ == nullptr || !initialized_) {

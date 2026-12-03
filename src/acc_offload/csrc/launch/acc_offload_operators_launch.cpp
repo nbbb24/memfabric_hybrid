@@ -37,6 +37,16 @@ int32_t AccOffloadInitializeAicpu()
 }
 #endif
 
+void AccOffloadAicpuGatherLaunch(AccOffloadAicpuGatherCallback callback, const AccOffloadAicpuGatherParam &param,
+                                 uint8_t deviceId)
+{
+    auto launchStream = c10_npu::getCurrentNPUStream(deviceId);
+    c10_npu::NPUStreamGuard guard(launchStream);
+    auto stream = launchStream.stream(false);
+    at_npu::native::OpCommand::RunOpApiV2("acc_aicpu_entry_gather",
+                                          [callback, param, stream]() -> int { return callback(param, stream); });
+}
+
 void AccOffloadAicpuLaunch(AccOffloadAicpuCallback callback, const AccOffloadAicpuParam &param, uint8_t deviceId)
 {
     c10_npu::OptionalNPUGuard npuGuard;

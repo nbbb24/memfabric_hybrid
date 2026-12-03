@@ -39,12 +39,13 @@ namespace {
 
 constexpr uint64_t HOST_TRANSFER_FLAG_SIZE = sizeof(uint64_t);
 
-Result SerializeUrmaPrivateData(const UrmaEndpointDesc &desc, uint32_t hostId, TransportPrivateData &data)
+Result SerializeUrmaPrivateData(const UrmaEndpointDesc &desc, uint32_t hostId, uint16_t listenPort,
+                                TransportPrivateData &data)
 {
     UrmaPrivateDataDesc header{};
     header.version = URMA_HOST_PRIVATE_DATA_VERSION;
     header.payloadLen = sizeof(UrmaHostEndpointDesc);
-    const UrmaHostEndpointDesc host{desc, hostId};
+    const UrmaHostEndpointDesc host{desc, hostId, listenPort};
     data.key.ResizeBytes(sizeof(header) + sizeof(host));
     std::memcpy(data.key.ByteData(), &header, sizeof(header));
     std::memcpy(data.key.ByteData() + sizeof(header), &host, sizeof(host));
@@ -186,14 +187,25 @@ Result HostUrmaTransportManager::OpenDevice(const TransportOptions &options)
         BM_LOG_ERROR("Failed to create Host URMA endpoint, rankId: " << rankId_ << " ret: " << ret);
         return ret;
     }
+    uint32_t listenPort = 0;
+    ret = DlHcommApi::HcommEndpointGetListenPort(localEndpoint_, &listenPort);
+    if (ret != BM_OK || listenPort == 0 || listenPort > UINT16_MAX) {
+        BM_LOG_ERROR("Failed to obtain Host URMA dynamic listen port; matching HCOMM is required, rankId: "
+                     << rankId_ << " port: " << listenPort << " ret: " << ret);
+        (void)hcommApi_.DestroyEndpoint(localEndpoint_);
+        localEndpoint_ = nullptr;
+        return ret != BM_OK ? ret : BM_INVALID_PARAM;
+    }
+    localListenPort_ = static_cast<uint16_t>(listenPort);
     ret = InitHostTransferFlagLocked();
     if (ret != BM_OK) {
         (void)hcommApi_.DestroyEndpoint(localEndpoint_);
         localEndpoint_ = nullptr;
+        localListenPort_ = 0;
         return ret;
     }
     opened_ = true;
-    BM_LOG_INFO("HostUrmaTransportManager opened, rankId: " << rankId_);
+    BM_LOG_INFO("HostUrmaTransportManager opened, rankId: " << rankId_ << " listenPort: " << localListenPort_);
     return BM_OK;
 }
 
@@ -301,6 +313,7 @@ Result HostUrmaTransportManager::CloseDevice()
         (void)hcommApi_.DestroyEndpoint(localEndpoint_);
         localEndpoint_ = nullptr;
     }
+    localListenPort_ = 0;
     opened_ = false;
     BM_LOG_INFO("HostUrmaTransportManager closed, rankId: " << rankId_);
     return finalRet;
@@ -477,6 +490,8 @@ Result HostUrmaTransportManager::QueryMemoryKey(uint64_t addr, TransportMemoryKe
 
     // Build key layout: [keys[0]=magic, keys[1]=gva, keys[2..]=UrmaExportDesc+hcommDesc+flagDesc]
     key.ResizeWords(DEVICE_URMA_MAX_EXPORT_KEY_LENGTH);
+    key.ResizeBytes(std::max(key.ByteSize(), DEVICE_URMA_EXPORT_KEY_HEADER_SLOTS * sizeof(uint64_t) + exportHdrSize +
+                                                 hcommDescLen + flagDescLen));
     key.keys[0] = URMA_EXPORT_DESC_MAGIC;
     key.keys[1] = it->second.exportedGva;
     uint8_t *payload = reinterpret_cast<uint8_t *>(&key.keys[DEVICE_URMA_EXPORT_KEY_HEADER_SLOTS]);
@@ -541,7 +556,7 @@ Result HostUrmaTransportManager::PreparePeerLocked(uint32_t peerRank, RemoteRank
     state.channelName = UrmaChannelSessionName(localEndpointDesc_, state.endpointDesc);
     channelDesc.channelName = state.channelName.c_str();
     channelDesc.exchangeAllMems = true;
-    channelDesc.port = 0;
+    channelDesc.port = localListenPort_;
     channelDesc.role = (rankId_ > peerRank) ? HCOMM_SOCKET_ROLE_CLIENT : HCOMM_SOCKET_ROLE_SERVER;
     ChannelHandle channel = 0;
     ret = HcommApiWrapper::CreateChannel(localEndpoint_, COMM_ENGINE_CPU, channelDesc, channel);
@@ -552,7 +567,7 @@ Result HostUrmaTransportManager::PreparePeerLocked(uint32_t peerRank, RemoteRank
     state.channelDesc = channelDesc;
     state.channel = channel;
     BM_LOG_INFO("Host URMA channel created with peer "
-                << peerRank << " channel: " << channel
+                << peerRank << " channel: " << channel << " port: " << channelDesc.port
                 << " role: " << (channelDesc.role == HCOMM_SOCKET_ROLE_CLIENT ? "CLIENT" : "SERVER"));
     return BM_OK;
 }
@@ -637,9 +652,17 @@ Result HostUrmaTransportManager::ConnectRank(uint32_t rankId)
         BM_LOG_ERROR("host_urma peer not prepared, rankId: " << rankId_ << " peerRank: " << rankId);
         return BM_NOT_CONNECTED;
     }
+    std::vector<device::HcommChannelReadyPeer> peers;
+    peers.reserve(remoteRanks_.size());
+    for (const auto &peer : remoteRanks_) {
+        if (peer.second.channel != 0) {
+            peers.push_back({peer.second.channel, peer.first});
+        }
+    }
+
     const auto timeout =
         std::chrono::seconds(MfEnvUtil::GetOptionalUintOrDefault(env::MF_QP_READY_CHECK_TIMEOUT_BASE, 100));
-    return HcommApiWrapper::WaitForChannelsReady({{it->second.channel, rankId}}, timeout, rankId_);
+    return HcommApiWrapper::WaitForChannelsReady(peers, timeout, rankId_);
 }
 
 Result HostUrmaTransportManager::UpdateRankOptions(const HybmTransPrepareOptions &options)
@@ -685,7 +708,7 @@ const TransportPrivateData HostUrmaTransportManager::GetPrivateData() const
         BM_LOG_ERROR("HostUrmaTransportManager not opened, returning empty private data");
         return data;
     }
-    auto ret = SerializeUrmaPrivateData(localEndpointDesc_, rankId_, data);
+    auto ret = SerializeUrmaPrivateData(localEndpointDesc_, rankId_, localListenPort_, data);
     if (ret != BM_OK) {
         BM_LOG_ERROR("Failed to serialize private data, ret: " << ret);
     }

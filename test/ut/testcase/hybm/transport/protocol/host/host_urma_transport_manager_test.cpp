@@ -46,6 +46,7 @@ namespace {
 constexpr int32_t LOGICAL_DEVICE = 2;
 constexpr int32_t PHYSICAL_DEVICE = 7;
 constexpr uint32_t PEER_RANK = 1U;
+constexpr uint16_t LISTEN_PORT = 54321U;
 constexpr ChannelHandle FIRST_CHANNEL = 0xA501U;
 const EndpointHandle ENDPOINT = reinterpret_cast<EndpointHandle>(0xA500U);
 constexpr char HOST_EID[] = "00112233445566778899aabbccddeeff";
@@ -69,6 +70,7 @@ struct CreatedChannel {
 
 struct HostUrmaCalls {
     std::vector<EndpointDesc> endpoints;
+    std::vector<EndpointHandle> listenEndpoints;
     std::vector<EndpointHandle> destroyedEndpoints;
     std::vector<RegisteredMemory> registrations;
     std::vector<HcommMemHandle> exports;
@@ -88,6 +90,7 @@ struct HostUrmaApiGuard {
     aclrtGetPhyDevIdByLogicDevIdFunc getPhysicalDevice{AscendRtApi().pAclrtGetPhyDevIdByLogicDevId_};
     hcommEndpointCreateFunc createEndpoint{DlHcommApi::gHcommEndpointCreate};
     hcommEndpointDestroyFunc destroyEndpoint{DlHcommApi::gHcommEndpointDestroy};
+    hcommEndpointGetListenPortFunc getListenPort{DlHcommApi::gHcommEndpointGetListenPort};
     hcommMemRegFunc registerMemory{DlHcommApi::gHcommMemReg};
     hcommMemUnregFunc unregisterMemory{DlHcommApi::gHcommMemUnreg};
     hcommMemExportFunc exportMemory{DlHcommApi::gHcommMemExport};
@@ -102,6 +105,7 @@ struct HostUrmaApiGuard {
         AscendRtApi().pAclrtGetPhyDevIdByLogicDevId_ = getPhysicalDevice;
         DlHcommApi::gHcommEndpointCreate = createEndpoint;
         DlHcommApi::gHcommEndpointDestroy = destroyEndpoint;
+        DlHcommApi::gHcommEndpointGetListenPort = getListenPort;
         DlHcommApi::gHcommMemReg = registerMemory;
         DlHcommApi::gHcommMemUnreg = unregisterMemory;
         DlHcommApi::gHcommMemExport = exportMemory;
@@ -179,6 +183,12 @@ protected:
         DlHcommApi::gHcommEndpointDestroy = [](EndpointHandle endpoint) {
             gCalls.destroyedEndpoints.push_back(endpoint);
             gCalls.releaseOrder.push_back('E');
+            return BM_OK;
+        };
+        DlHcommApi::gHcommEndpointGetListenPort = [](EndpointHandle endpoint, uint32_t *port) {
+            EXPECT_EQ(endpoint, ENDPOINT);
+            gCalls.listenEndpoints.push_back(endpoint);
+            *port = LISTEN_PORT;
             return BM_OK;
         };
         DlHcommApi::gHcommMemReg = [](EndpointHandle endpoint, const char *tag, const HcommCommMem *memory,
@@ -299,6 +309,7 @@ TEST_F(HostUrmaTransportManagerTest, OpenDevicePublishesHostEndpointAndReleasesT
     EXPECT_EQ(header.version, URMA_HOST_PRIVATE_DATA_VERSION);
     EXPECT_EQ(header.payloadLen, sizeof(host));
     EXPECT_EQ(host.hostId, options_.rankId);
+    EXPECT_EQ(host.listenPort, LISTEN_PORT);
     EXPECT_EQ(host.endpoint.devPhyId, static_cast<uint32_t>(PHYSICAL_DEVICE));
     EXPECT_EQ(host.endpoint.superDevId, UINT32_MAX);
     EXPECT_EQ(host.endpoint.processId, static_cast<uint32_t>(getpid()));
@@ -309,8 +320,10 @@ TEST_F(HostUrmaTransportManagerTest, OpenDevicePublishesHostEndpointAndReleasesT
 
     EXPECT_EQ(manager_->OpenDevice(options_), BM_OK);
     EXPECT_EQ(gCalls.endpoints.size(), 1U);
+    EXPECT_EQ(gCalls.listenEndpoints, (std::vector<EndpointHandle>{ENDPOINT}));
     EXPECT_EQ(gCalls.registrations.size(), 1U);
     EXPECT_EQ(manager_->CloseDevice(), BM_OK);
+    EXPECT_TRUE(manager_->GetPrivateData().key.Empty());
     EXPECT_EQ(gCalls.unregistrations, (std::vector<HcommMemHandle>{flag.handle}));
     EXPECT_EQ(gCalls.destroyedEndpoints, (std::vector<EndpointHandle>{ENDPOINT}));
     EXPECT_EQ(gCalls.releaseOrder, (std::vector<char>{'F', 'E'}));
@@ -386,7 +399,7 @@ TEST_F(HostUrmaTransportManagerTest, PrepareCreatesCpuChannelAndConnectPollsUnti
     EXPECT_EQ(channel.descriptor.header.size, sizeof(HcommChannelDesc));
     EXPECT_EQ(channel.descriptor.role, HCOMM_SOCKET_ROLE_SERVER);
     EXPECT_TRUE(channel.descriptor.exchangeAllMems);
-    EXPECT_EQ(channel.descriptor.port, 0U);
+    EXPECT_EQ(channel.descriptor.port, LISTEN_PORT);
     EXPECT_EQ(remote.protocol, COMM_PROTOCOL_UBC_CTP);
     EXPECT_EQ(remote.loc.locType, ENDPOINT_LOC_TYPE_DEVICE);
     EXPECT_EQ(remote.loc.device.devPhyId, PEER_RANK + 3U);
@@ -450,8 +463,11 @@ TEST_F(HostUrmaTransportManagerTest, RemoveRankPreservesOtherPeerAndSupportsReco
     ASSERT_EQ(manager_->Prepare(MakePeerOptions(1U)), BM_OK);
     ASSERT_EQ(gCalls.channels.size(), 3U);
     EXPECT_EQ(gCalls.channels.back().name, firstName);
+    gCalls.polledChannels.clear();
     EXPECT_EQ(manager_->ConnectRank(1U), BM_OK);
-    EXPECT_EQ(gCalls.polledChannels.back(), FIRST_CHANNEL + 2U);
+    auto polled = gCalls.polledChannels;
+    std::sort(polled.begin(), polled.end());
+    EXPECT_EQ(polled, (std::vector<ChannelHandle>{FIRST_CHANNEL + 1U, FIRST_CHANNEL + 2U}));
     EXPECT_EQ(manager_->CloseDevice(), BM_OK);
     auto destroyed = gCalls.destroyedChannels;
     std::sort(destroyed.begin(), destroyed.end());

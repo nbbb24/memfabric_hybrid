@@ -39,3 +39,22 @@ HYBM_API int32_t hybm_data_device_copy(hybm_entity_t e, const hybm_device_copy_p
     // The caller selects the device before submission; do not initialize it during capture.
     return static_cast<MemEntity *>(e)->DeviceCopy(*params);
 }
+
+HYBM_API int32_t hybm_prepare_device_gather(hybm_entity_t e, const hybm_device_gather_layout *layout)
+{
+    if (e == nullptr || layout == nullptr || layout->peers == nullptr) {
+        return BM_INVALID_PARAM;
+    }
+
+    return static_cast<MemEntity *>(e)->PrepareDeviceGather(*layout);
+}
+
+HYBM_API int32_t hybm_data_device_gather(hybm_entity_t e, const hybm_device_gather_params *params)
+{
+    if (e == nullptr || params == nullptr || params->destination == 0 || params->ids == nullptr ||
+        params->count == nullptr || params->stream == nullptr) {
+        return BM_INVALID_PARAM;
+    }
+
+    return static_cast<MemEntity *>(e)->DeviceGather(*params);
+}

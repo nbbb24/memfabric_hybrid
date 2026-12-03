@@ -231,6 +231,12 @@ Result HybmConnBasedSegment::AllocLocalMemory(uint64_t size, MemSlicePtr &slice)
 
     void *sliceAddr = localVirtualBase_ + allocatedSize_;
     auto gva = reinterpret_cast<uint64_t>(globalVirtualAddress_ + options_.maxSize * options_.rankId + allocatedSize_);
+    if (size == 0) {
+        slice = std::make_shared<MemSlice>(sliceCount_++, HYBM_MEM_TYPE_HOST, MEM_PT_TYPE_SVM, gva,
+                                           reinterpret_cast<uint64_t>(sliceAddr), 0);
+        slices_.emplace(slice->index_, slice);
+        return BM_OK;
+    }
     void *mapped = nullptr;
     MemAllocMethod allocMethod = MemAllocMethod::MMAP;
     auto ret = MapSlice(mapped, sliceAddr, allocatedSize_, size, gva, allocMethod);
@@ -487,7 +493,8 @@ void HybmConnBasedSegment::FreeMemory() noexcept
 {
     while (!slices_.empty()) {
         auto slice = slices_.begin()->second.slice;
-        const bool ownsBackingMemory = clusterRole_ == HYBM_CLUSTER_ROLE_DEFAULT && (slice->gva_ != 0U);
+        const bool ownsBackingMemory =
+            clusterRole_ == HYBM_CLUSTER_ROLE_DEFAULT && (slice->gva_ != 0U) && (slice->size_ != 0U);
         ReleaseSliceMemory(slice);
         if (ownsBackingMemory) {
             FreeAllocatedMemory(reinterpret_cast<void *>(slice->vAddress_), slice->size_, slice->allocMethod_);
@@ -744,7 +751,9 @@ Result HybmConnBasedSegment::ReleaseSliceMemory(const MemSlicePtr &slice) noexce
         BM_LOG_ERROR("input slice(magic:" << std::hex << slice->magic_ << ") not match.");
         return BM_INVALID_PARAM;
     }
-    HybmVaManager::GetInstance().RemoveOneVaInfo(slice->vAddress_, HVM_HVA);
+    if (slice->size_ != 0U) {
+        HybmVaManager::GetInstance().RemoveOneVaInfo(slice->vAddress_, HVM_HVA);
+    }
     exportMap_.erase(slice->index_);
     slices_.erase(pos);
 

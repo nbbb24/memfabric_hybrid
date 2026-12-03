@@ -416,7 +416,7 @@ TEST_F(AccOffloadDramEntryTest, SharedAicpuBackendRejectsA3WithoutMteWarmup)
 TEST_F(AccOffloadDramEntryTest, SharedAicpuPeersFollowHostAndDeviceInsteadOfRankBlocks)
 {
     AccOffloadSharedDramAicpuEntry entry(HYBM_ENTITY_ID_OFFLOAD_BASE);
-    std::vector<AccOffloadSharedDramAicpuEntry::PoolBacking> pools(5);
+    std::vector<PoolBacking> pools(5);
     const std::array<char, 5> hosts{'a', 'b', 'a', 'b', 'a'};
     const std::array<int32_t, 5> devices{5, 1, 1, 5, 3};
     const std::array<uint32_t, 5> previous{4, 3, 0, 1, 2};
@@ -438,7 +438,7 @@ TEST_F(AccOffloadDramEntryTest, SharedAicpuPeersExcludeOtherPidNamespacesAndDupl
 {
     AccOffloadSharedDramAicpuEntry entry(HYBM_ENTITY_ID_OFFLOAD_BASE);
     entry.options_.rankId = 0;
-    std::vector<AccOffloadSharedDramAicpuEntry::PoolBacking> pools(3);
+    std::vector<PoolBacking> pools(3);
     for (uint32_t rank = 0; rank < pools.size(); ++rank) {
         pools[rank].bootId[0] = 'a';
         pools[rank].physicalDevice = rank;
@@ -472,10 +472,10 @@ TEST_F(AccOffloadDramEntryTest, SharedAicpuCopyUsesDiscoveredPeersAndSkipsEmptyP
         .expects(once())
         .with(any(), eq(4U), eq(QUERY_VA + 4 * POOL_SIZE), eq(POOL_SIZE))
         .will(returnValue(OFFLOAD_OK));
-    EXPECT_EQ(entry.PrepareSharedCopy(), OFFLOAD_OK);
+    EXPECT_EQ(entry.PrepareSharedCopyRdma(), OFFLOAD_OK);
     entry.size_ = 0;
     entry.peerPoolSize_ = 0;
-    EXPECT_EQ(entry.PrepareSharedCopy(), OFFLOAD_OK);
+    EXPECT_EQ(entry.PrepareSharedCopyRdma(), OFFLOAD_OK);
 }
 
 TEST_F(AccOffloadDramEntryTest, ValidateRejectsBadSharedGeometry)

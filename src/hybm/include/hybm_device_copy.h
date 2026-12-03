@@ -37,6 +37,35 @@ int32_t hybm_prepare_device_copy(hybm_entity_t e, uint32_t rankId, uint64_t pool
  * Success queues both copying and its completion dependency on stream. */
 int32_t hybm_data_device_copy(hybm_entity_t e, const hybm_device_copy_params *params);
 
+typedef struct {
+    uint32_t rankId;
+    uint32_t reserved0;
+    uint64_t poolBase;
+    uint64_t poolSize;
+    uint64_t reserved[4];
+} hybm_device_gather_peer;
+
+typedef struct {
+    const hybm_device_gather_peer *peers;
+    uint32_t peerCount;
+    uint32_t entryBytes;
+    uint32_t rowsPerPeer;
+} hybm_device_gather_layout;
+
+typedef struct {
+    uint64_t destination;
+    const int64_t *ids;
+    const uint32_t *count;
+    void *stream;
+} hybm_device_gather_params;
+
+/* Prepare and register outside capture. The caller keeps weights and registered HBM
+ * alive until all referencing graphs are destroyed and the entity is torn down.
+ * Each execution reads count on device; the caller provides at least count IDs
+ * and count * entryBytes of output space. */
+int32_t hybm_prepare_device_gather(hybm_entity_t e, const hybm_device_gather_layout *layout);
+int32_t hybm_data_device_gather(hybm_entity_t e, const hybm_device_gather_params *params);
+
 #ifdef __cplusplus
 }
 #endif

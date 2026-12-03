@@ -33,9 +33,10 @@ if(NOT DEFINED AICPU_KERNEL_SRC)
   set(AICPU_KERNEL_SRC
       "${CMAKE_CURRENT_SOURCE_DIR}/hybm_batch_transfer.cc"
       "${CMAKE_CURRENT_SOURCE_DIR}/hybm_rdma_aicpu.cc"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hybm_sdma_aicpu.cc"
       "${CMAKE_CURRENT_SOURCE_DIR}/hybm_sdma_device_copy.cpp"
       "${CMAKE_CURRENT_SOURCE_DIR}/hybm_urma_device_copy.cc"
-      "${CMAKE_CURRENT_SOURCE_DIR}/hybm_sdma_aicpu.cc"
+      "${CMAKE_CURRENT_SOURCE_DIR}/hybm_urma_entry_gather.cc"
   )
 endif()
 
@@ -56,6 +57,7 @@ set(AICPU_KERNEL_DEPS
     ${CMAKE_CURRENT_SOURCE_DIR}/hybm_batch_transfer.h
     ${CMAKE_CURRENT_SOURCE_DIR}/hybm_sdma_device_copy.h
     ${CMAKE_CURRENT_SOURCE_DIR}/hybm_urma_device_copy.h
+    ${CMAKE_CURRENT_SOURCE_DIR}/hybm_urma_entry_gather.h
     ${CMAKE_CURRENT_SOURCE_DIR}/hybm_rdma_aicpu.h
     ${CMAKE_CURRENT_SOURCE_DIR}/hybm_sdma_aicpu.h
     ${CMAKE_CURRENT_SOURCE_DIR}/hybm_kernel_log.h

@@ -32,6 +32,7 @@
 #include "hybm_urma_common.h"
 #include "hybm_kernel_hepler.h"
 #include "hybm_urma_device_copy.h"
+#include "hybm_urma_entry_gather.h"
 #include "urma_topo_def.h"
 #include "urma_topo_manager.h"
 
@@ -133,6 +134,9 @@ public:
     Result WriteRemoteAsync(uint32_t rankId, uint64_t lAddr, uint64_t rAddr, uint64_t size) override;
 
     Result WriteRemoteBatchAsync(uint32_t rankId, const CopyDescriptor &descriptor) override;
+
+    Result PrepareDeviceGather(const hybm_device_gather_layout &layout) override;
+    Result DeviceGather(const hybm_device_gather_params &params) override;
 
     Result PrepareDeviceCopy(uint32_t rankId, uint64_t poolBase, uint64_t poolSize) override;
     Result DeviceCopy(const hybm_device_copy_params &params) override;
@@ -260,18 +264,42 @@ private:
 
     static ContextRegistry &GetContextRegistry();
 
+    struct UrmaGatherPeer {
+        uint32_t rankId;
+        uint64_t importedBase;
+        HcommThreadHandle thread;
+        HcommChannelHandle channel;
+        HcommBatchTransferDesc marker;
+    };
+
+    struct UrmaGatherResources {
+        void *deviceAllocation{nullptr};
+        HybmUrmaGatherContext *deviceContext{nullptr};
+        std::vector<NotifyResource *> notifies;
+        std::vector<uint32_t> ranks;
+        aclrtFuncHandle function{nullptr};
+        bool submissionFailed{false};
+    };
+
+    Result PrepareGatherPeer(const hybm_device_gather_peer &input, UrmaGatherPeer &peer, NotifyResource *&notify);
+    Result AllocateGatherStorage(const hybm_device_gather_layout &layout, const std::vector<UrmaGatherPeer> &peers,
+                                 UrmaGatherResources &resources);
+    Result SubmitGather(UrmaGatherResources &resources, void *stream, void *args, size_t argsSize);
+    void ReleaseGatherResources(UrmaGatherResources &resources);
+    std::unique_ptr<UrmaGatherResources> gather_;
+
     struct UrmaDeviceCopyResources {
         HybmUrmaDeviceCopyContext hostContext{};
         void *deviceAllocation{nullptr};
         HybmUrmaDeviceCopyContext *deviceContext{nullptr};
         NotifyResource *notify{nullptr};
+        aclrtFuncHandle function{nullptr};
         bool submissionFailed{false};
     };
 
     void ReleaseDeviceCopyResources(UrmaDeviceCopyResources &resources);
     void CleanupDeviceCopyResourcesLocked();
     std::unique_ptr<UrmaDeviceCopyResources> deviceCopy_;
-    aclrtFuncHandle deviceCopyFunc_{nullptr};
 
     // Initialization/open/close helpers and lifecycle
     Result RegisterMemoryRegionLocked(const TransportMemoryRegion &mr, uint64_t deviceVa);

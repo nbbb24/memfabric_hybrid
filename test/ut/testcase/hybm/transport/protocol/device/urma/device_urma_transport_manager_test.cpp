@@ -88,6 +88,7 @@ constexpr ChannelHandle MOCK_CHANNEL = 0xA503UL;
 constexpr HcommThreadHandle MOCK_THREAD = 0xA504UL;
 constexpr uint64_t MOCK_LOCAL_ADDR = 0x100000UL;
 constexpr uint64_t MOCK_REMOTE_ADDR = 0x200000UL;
+constexpr uint64_t MOCK_IMPORTED_ADDR = 0x600000UL;
 constexpr uint64_t MOCK_NOTIFY_ADDR = 0x300000UL;
 constexpr uint64_t MOCK_SECOND_NOTIFY_ADDR = 0x301000UL;
 constexpr uint64_t MOCK_SIZE = 0x1000UL;
@@ -530,6 +531,15 @@ int32_t MockHcommMemImportInvalidType(EndpointHandle endpoint, const void *memDe
     commMem->addr = reinterpret_cast<void *>(MOCK_REMOTE_ADDR);
     commMem->size = MOCK_SIZE;
     return BM_OK;
+}
+
+int32_t MockHcommMemImportTranslated(EndpointHandle endpoint, const void *desc, uint32_t size, HcommCommMem *mem)
+{
+    auto ret = MockHcommMemImport(endpoint, desc, size, mem);
+    if (*static_cast<const uint8_t *>(desc) != 0xF1U) {
+        mem->addr = reinterpret_cast<void *>(MOCK_IMPORTED_ADDR);
+    }
+    return ret;
 }
 
 int32_t MockHcommMemImportFail(EndpointHandle, const void *, uint32_t, HcommCommMem *)
@@ -5467,6 +5477,7 @@ TEST(DeviceUrmaTransportManagerTest, OffloadPrepareConsumesHostEndpointMetadata)
     ock::mf::transport::host::HostUrmaTransportManager host;
     host.opened_ = true;
     host.rankId_ = 0U;
+    host.localListenPort_ = 54321U;
     host.localEndpointDesc_ = MakeEndpointDesc();
     host.localEndpointDesc_.processId = 123U;
     host.localEndpointDesc_.instanceId = 456U;
@@ -5485,6 +5496,7 @@ TEST(DeviceUrmaTransportManagerTest, OffloadPrepareConsumesHostEndpointMetadata)
     EXPECT_EQ(peer.channelDesc.remoteEndpoint.loc.locType, ENDPOINT_LOC_TYPE_HOST);
     EXPECT_EQ(peer.channelDesc.remoteEndpoint.loc.host.id, 0U);
     EXPECT_EQ(peer.channelDesc.role, HCOMM_SOCKET_ROLE_CLIENT);
+    EXPECT_EQ(peer.channelDesc.port, host.localListenPort_);
     EXPECT_EQ(peer.remoteEndpointDesc.processId, 123U);
     EXPECT_EQ(peer.remoteEndpointDesc.instanceId, 456U);
     EXPECT_EQ(peer.channelName, UrmaChannelSessionName(host.localEndpointDesc_, device.localEndpointDesc_[0]));
@@ -5496,14 +5508,7 @@ TEST(DeviceUrmaTransportManagerTest, PrepareDeviceCopyBindsImportedPoolAndReuses
 {
     DeviceTestFixture fixture;
     fixture.InstallDeviceCopyMocks();
-    constexpr uint64_t importedBase = 0x600000U;
-    DlHcommApi::gHcommMemImport = [](EndpointHandle endpoint, const void *desc, uint32_t size, HcommCommMem *mem) {
-        auto ret = MockHcommMemImport(endpoint, desc, size, mem);
-        if (*static_cast<const uint8_t *>(desc) != 0xF1U) {
-            mem->addr = reinterpret_cast<void *>(importedBase);
-        }
-        return ret;
-    };
+    DlHcommApi::gHcommMemImport = MockHcommMemImportTranslated;
     DeviceUrmaTransportManager manager;
     fixture.OpenAndPreparePeer(manager);
     constexpr uint64_t offset = 0x100U;
@@ -5513,6 +5518,7 @@ TEST(DeviceUrmaTransportManagerTest, PrepareDeviceCopyBindsImportedPoolAndReuses
 
     ASSERT_EQ(manager.PrepareDeviceCopy(1U, MOCK_REMOTE_ADDR + offset, poolSize), BM_OK);
     ASSERT_NE(manager.deviceCopy_, nullptr);
+    EXPECT_EQ(manager.deviceCopy_->function, MOCK_WRITE_FUNC);
     const auto *deviceContext = manager.deviceCopy_->deviceContext;
     const auto &context = *deviceContext;
     EXPECT_EQ(context.rankId, 1U);
@@ -5520,7 +5526,7 @@ TEST(DeviceUrmaTransportManagerTest, PrepareDeviceCopyBindsImportedPoolAndReuses
     EXPECT_EQ(context.channel, MOCK_CHANNEL);
     EXPECT_EQ(context.poolBase, MOCK_REMOTE_ADDR + offset);
     EXPECT_EQ(context.poolSize, poolSize);
-    EXPECT_EQ(context.importedBase, importedBase + offset);
+    EXPECT_EQ(context.importedBase, MOCK_IMPORTED_ADDR + offset);
     EXPECT_EQ(context.capacity, HCOMM_BATCH_TRANSFER_MAX_DESC_NUM);
     EXPECT_EQ(context.maxRecords, HYBM_DEVICE_COPY_MAX_RECORDS);
     EXPECT_NE(context.descriptors, nullptr);
@@ -5539,7 +5545,6 @@ TEST(DeviceUrmaTransportManagerTest, PrepareDeviceCopyBindsImportedPoolAndReuses
     EXPECT_EQ(g_aclrtMallocCallCount, allocations);
     fixture.CleanupAndClose(manager);
     EXPECT_EQ(manager.deviceCopy_, nullptr);
-    EXPECT_EQ(manager.deviceCopyFunc_, nullptr);
 }
 
 TEST(DeviceUrmaTransportManagerTest, DeviceCopyLaunchesOnceAndWaitsOnTheCallerStream)
@@ -5579,4 +5584,67 @@ TEST(DeviceUrmaTransportManagerTest, DeviceCopyLaunchesOnceAndWaitsOnTheCallerSt
     }
     EXPECT_FALSE(manager.deviceCopy_->submissionFailed);
     fixture.CleanupAndClose(manager);
+}
+
+TEST(DeviceUrmaTransportManagerTest, SharedA5EngramGatherLaunchesWithBothShardsAndWaitsForEach)
+{
+    DeviceTestFixture fixture;
+    fixture.InstallAll();
+    DlHcommApi::gHcommMemImport = MockHcommMemImportTranslated;
+    DeviceUrmaTransportManager manager;
+    fixture.OpenAndPreparePeers(manager, {1U, 2U});
+    InstallDistinctSecondNotifyMocks();
+    AscendRtApi().pAclrtBinaryGetFunction_ = [](aclrtBinHandle handle, const char *name, aclrtFuncHandle *function) {
+        if (std::strcmp(name, "HybmUrmaEntryGather") != 0) {
+            return MockAclrtBinaryGetFunction(handle, name, function);
+        }
+        EXPECT_EQ(handle, MOCK_BIN_HANDLE);
+        *function = MOCK_READ_FUNC;
+        return BM_OK;
+    };
+    constexpr uint32_t entryBytes = 64U;
+    constexpr uint32_t rowsPerPeer = 8U;
+    constexpr uint64_t shardBytes = entryBytes * rowsPerPeer;
+    const hybm_device_gather_peer peers[] = {{1U, 0U, MOCK_REMOTE_ADDR, shardBytes, {}},
+                                             {2U, 0U, MOCK_REMOTE_ADDR + shardBytes, shardBytes, {}}};
+    ASSERT_EQ(manager.PrepareDeviceGather({peers, 2U, entryBytes, rowsPerPeer}), BM_OK);
+
+    fixture.AddLocalReg(manager, MOCK_LOCAL_ADDR, MOCK_SIZE, REG_MR_FLAG_HBM, 0);
+    static HybmUrmaGatherArgs submitted;
+    submitted = {};
+    AscendRtApi().pAclrtKernelArgsInit_ = [](aclrtFuncHandle function, aclrtArgsHandle *args) {
+        EXPECT_EQ(function, MOCK_READ_FUNC);
+        EXPECT_TRUE(g_waitedNotifies.empty());
+        return MockAclrtKernelArgsInit(function, args);
+    };
+    AscendRtApi().pAclrtKernelArgsAppend_ = [](aclrtArgsHandle handle, void *param, size_t size,
+                                               aclrtParamHandle *paramHandle) {
+        EXPECT_EQ(handle, MOCK_ARGS_HANDLE);
+        EXPECT_EQ(size, sizeof(submitted));
+        submitted = *static_cast<const HybmUrmaGatherArgs *>(param);
+        *paramHandle = MOCK_PARAM_HANDLE;
+        return BM_OK;
+    };
+    const int64_t ids[] = {2 * rowsPerPeer, rowsPerPeer + 1};
+    const uint32_t count = 2U;
+    const auto destination = MOCK_LOCAL_ADDR + entryBytes;
+    g_kernelLaunchCallCount = 0;
+    ASSERT_EQ(manager.DeviceGather({destination, ids, &count, MOCK_STREAM}), BM_OK);
+    EXPECT_EQ(g_kernelLaunchCallCount, 1U);
+    EXPECT_EQ(submitted.ids, ids);
+    EXPECT_EQ(submitted.count, &count);
+    EXPECT_EQ(submitted.destination, destination);
+    EXPECT_EQ(submitted.destinationBytes, MOCK_SIZE - entryBytes);
+    ASSERT_NE(submitted.context, nullptr);
+    const auto &ctx = *submitted.context;
+    EXPECT_EQ(ctx.entryBytes, entryBytes);
+    EXPECT_EQ(ctx.rowsPerPeer, rowsPerPeer);
+    ASSERT_EQ(ctx.batch.rank_num, 2U);
+    for (uint32_t i = 0; i < ctx.batch.rank_num; ++i) {
+        EXPECT_EQ(ctx.batch.rank_id_list[i], peers[i].rankId);
+        EXPECT_EQ(ctx.importedBases[i], MOCK_IMPORTED_ADDR + i * shardBytes);
+    }
+    EXPECT_EQ(g_waitedNotifies, (std::vector<void *>{MOCK_NOTIFY, MOCK_SECOND_NOTIFY}));
+    fixture.CleanupAndClose(manager);
+    EXPECT_EQ(manager.gather_, nullptr);
 }

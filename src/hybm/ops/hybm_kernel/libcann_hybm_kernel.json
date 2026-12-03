@@ -33,5 +33,12 @@
             "kernelSo": "libcann_hybm_kernel.so",
             "opKernelLib": "AICPUKernel"
         }
+    },
+    "HybmUrmaEntryGather": {
+        "opInfo": {
+            "functionName": "HybmUrmaEntryGather",
+            "kernelSo": "libcann_hybm_kernel.so",
+            "opKernelLib": "AICPUKernel"
+        }
     }
 }

@@ -137,6 +137,16 @@ public:
     virtual Result TransferRemoteBatchAsync(const hybm_batch_copy_params &params, hybm_data_copy_direction direction,
                                             const RankGroupMap &groupMap, std::vector<uint32_t> &localIndices,
                                             RankGroupMap &unregisteredGroups, std::set<uint32_t> &batchRanks);
+    virtual int32_t PrepareDeviceGather(const hybm_device_gather_layout &layout)
+    {
+        return BM_NOT_SUPPORTED;
+    }
+
+    virtual int32_t DeviceGather(const hybm_device_gather_params &params)
+    {
+        return BM_NOT_SUPPORTED;
+    }
+
     virtual int32_t PrepareDeviceCopy(uint32_t, uint64_t, uint64_t)
     {
         return BM_NOT_SUPPORTED;

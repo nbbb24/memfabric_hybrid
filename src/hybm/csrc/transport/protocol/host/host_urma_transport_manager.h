@@ -103,6 +103,7 @@ private:
     HcommApiWrapper hcommApi_{};
     HcommEndpointHandle localEndpoint_{nullptr};
     UrmaEndpointDesc localEndpointDesc_{};
+    uint16_t localListenPort_{0};
 
     void *hostTransFlagPtr_{nullptr};
     uint64_t hostTransFlagSize_{0};

@@ -209,7 +209,7 @@ class Executor(Enum):
     AICPU = 1
 ```
 
-MTE 支持 LOCAL 和 SHARED。LOCAL + AICPU 在 A3 上使用 SDMA，在 A5 上使用 URMA；SHARED + AICPU 在 A2 上使用 RDMA。
+MTE 支持 LOCAL 和 SHARED。LOCAL + AICPU 在 A3 上使用 SDMA，在 A5 上使用 URMA。
 使用 AICPU 的配置方式如下：
 
 ```python
@@ -239,7 +239,7 @@ class OffloadConfig:
 |world_size属性|参与组网的rank数量（SHARED场景使用）|
 |rank_id属性|本地rank id（SHARED场景使用）|
 |scene属性|内存池场景，取值参考Scene枚举，默认LOCAL|
-|executor属性|拷贝执行方式，默认Executor.MTE；Executor.AICPU支持LOCAL A3/A5及SHARED A2|
+|executor属性|拷贝执行方式，默认Executor.MTE；Executor.AICPU支持LOCAL A3/A5、SHARED A2 RDMA及A5 URMA Engram|
 |flags属性|默认0；OFFLOAD_FLAG_GIANT_PAGE仅适用于LOCAL + MTE|
 |local_world_size属性|本机rank数；0表示world_size，必须整除world_size|
-|store_url属性|SHARED共享池的store地址。同组rank一致，不同实例独立；为空时先读取ASCEND_MF_STORE_URL，再按设备组推导端口|
+|store_url属性|SHARED共享池的store地址。同组rank一致，不同实例独立；为空时先读取ASCEND_MF_STORE_URL，再按设备组推导端口；A5 Shared AICPU 多 rank 要求显式 URL|

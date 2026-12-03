@@ -26,6 +26,7 @@ const char *AccOffloadLaunchApi::gAccOffloadLibName = "libmf_hybm_accoffload.so"
 
 AccOffloadSparseCopyFunc AccOffloadLaunchApi::pAccOffloadSparseCopy = nullptr;
 
+AccOffloadAicpuGatherLaunchFunc AccOffloadLaunchApi::pAccOffloadAicpuGatherLaunch = nullptr;
 AccOffloadAicpuLaunchFunc AccOffloadLaunchApi::pAccOffloadAicpuLaunch = nullptr;
 
 AccOffloadGroupPackCopyFunc AccOffloadLaunchApi::pAccOffloadGroupPackCopy = nullptr;
@@ -100,6 +101,8 @@ int32_t AccOffloadLaunchApi::TryLoadLibrary()
     DL_LOAD_SYM_OPTIONAL(pAccOffloadTransportEntryGather, AccOffloadTransportEntryGatherFunc, libHandle,
                          "AccOffloadTransportEntryGather");
 
+    DL_LOAD_SYM_OPTIONAL(pAccOffloadAicpuGatherLaunch, AccOffloadAicpuGatherLaunchFunc, libHandle,
+                         "AccOffloadAicpuGatherLaunch");
     gLoaded = true;
     refs = 1;
     return OFFLOAD_OK;
@@ -135,6 +138,8 @@ void AccOffloadLaunchApi::CleanupLibrary()
     pAccOffloadSparseCopy = nullptr;
 
     pAccOffloadAicpuLaunch = nullptr;
+
+    pAccOffloadAicpuGatherLaunch = nullptr;
 
     pAccOffloadGroupPackCopy = nullptr;
 
