@@ -42,6 +42,8 @@ yum install etcd.aarch64
 nohup etcd \
   --name test-etcd \
   --data-dir /tmp/etcd-data \
+  --auto-compaction-mode periodic \
+  --auto-compaction-retention 1h \
   --listen-client-urls http://<本机IP>:12335 \
   --advertise-client-urls http://127.0.0.1:12335 \
   --listen-peer-urls http://<本机IP>:12336 \
@@ -54,6 +56,8 @@ nohup etcd \
 > [!NOTE] 说明
 > 示例使用 12335/12336 端口（etcd 标准端口为 2379 客户端 / 2380 节点间通信）。
 > 后文 MF 侧地址的端口必须与 `listen-client-urls` 一致。
+
+`--auto-compaction-mode` 和 `--auto-compaction-retention` 参数的含义见 [MVCC 与自动压缩](#mvcc-与自动压缩)。
 
 验证 etcd 服务可用：
 
@@ -76,6 +80,8 @@ etcdctl --endpoints=http://127.0.0.1:12335 del "" --prefix
 nohup etcd \
   --name etcd-1 \
   --data-dir /data/etcd \
+  --auto-compaction-mode periodic \
+  --auto-compaction-retention 1h \
   --listen-client-urls http://<本机IP>:2379 \
   --advertise-client-urls http://<本机IP>:2379 \
   --listen-peer-urls http://<本机IP>:2380 \
@@ -89,42 +95,6 @@ MF 侧的地址填写任意一个存活节点即可，客户端会自动发现�
 
 > [!NOTE] 运维建议
 > `--data-dir` 放独立磁盘分区；对 etcd 数据量做监控（默认配额 2GB）；通过防火墙限制 2379 端口的访问来源——MemFabric 当前不支持 etcd 的用户名密码认证，需靠网络隔离保证安全。
-
-#### MVCC 存储与历史版本管理配置
-
-etcd 采用 MVCC（多版本并发控制）机制，每次写入都会保留历史版本而非直接覆盖。为防止历史版本无限累积导致磁盘空间耗尽（触发 `database space exceeded` 只读告警），建议在启动参数中配置自动压缩与合理的存储配额：
-
-```bash
-nohup etcd \
---name test-etcd \
---data-dir /tmp/etcd-data \
---listen-client-urls http://<本机IP>:12335 \
---advertise-client-urls http://127.0.0.1:12335 \
---listen-peer-urls http://<本机IP>:12336 \
---initial-advertise-peer-urls http://127.0.0.1:12336 \
---initial-cluster test-etcd=http://127.0.0.1:12336 \
---initial-cluster-token tkn1 \
---initial-cluster-state new \
---auto-compaction-mode periodic \
---auto-compaction-retention 1h \
---quota-backend-bytes 2147483648 &
-```
-
-MVCC 关键参数说明：
-
-```text
---auto-compaction-mode 与 --auto-compaction-retention：开启自动压缩，periodic 模式下 1h 表示仅保留最近 1 小时的历史版本，更早的版本将被自动清理。
---quota-backend-bytes：设置底层 BoltDB 的存储配额上限。默认值为 2GB（2147483648 字节），生产环境建议根据实际磁盘容量调大，但官方强烈建议不超过 8GB（8589934592 字节），否则会导致性能严重下降。
-```
-
-验证 MVCC 自动压缩与配额配置是否生效：
-
-```bash
-# 查看 etcd 状态及当前 DB 占用大小，确认未超出配额限制
-etcdctl --endpoints=http://127.0.0.1:12335 endpoint status --write-out=table
-# 手动触发压缩（测试自动压缩策略前，可先手动清理历史版本）
-etcdctl --endpoints=http://127.0.0.1:12335 compact $(etcdctl endpoint status --write-out=json | jq -r '.[0].Status.header.revision')
-```
 
 ### 3.2 安装带 etcd 后端的 MemFabric
 
@@ -270,3 +240,18 @@ etcd 模式下 MemFabric 会自动基于 etcd 的分布式锁在多个管理节�
 - [ConfigStore 工作原理与高可用机制](config_store_cluster_ha.md)
 - [ConfigStore 集群管理与 etcd 高可用方案设计](ConfigStore集群管理原理解析及基于etcd的高可用方案.md)
 - [软件安装](../../quick_start/installation.md)（run 包/whl 包安装与权限说明）
+
+### MVCC 与自动压缩
+
+etcd 使用多版本并发控制（MVCC）。更新或删除键时，etcd 会保留历史版本，因此频繁更新同一批键也会增加数据库占用。达到后端配额时，etcd 会触发 `NOSPACE` 告警并拒绝新的写入。
+
+- `--auto-compaction-mode periodic` 按时间窗口自动压缩历史版本。
+- `--auto-compaction-retention 1h` 将历史保留窗口设为 1 小时。压缩后仍可读取每个键的当前值，但无法再读取已压缩的历史版本。
+
+压缩释放的空间可供 etcd 后续写入复用，数据库文件大小通常不会随之减小。可在 etcd 服务日志中查看自动压缩记录和对应的 revision，并用以下命令查看数据库大小（将地址替换为实际客户端地址）：
+
+```bash
+etcdctl --endpoints=http://127.0.0.1:12335 endpoint status --write-out=table
+```
+
+`--quota-backend-bytes` 设置后端存储配额，默认值为 2 GiB（2147483648 字节）。生产环境可根据数据量和可用磁盘空间调整，通常建议不超过 8 GiB。
