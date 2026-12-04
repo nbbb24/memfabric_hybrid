@@ -180,8 +180,8 @@ def main():
     error = None
     if any(not 1 <= size <= (1 << 31) - 1 for size in args.record_bytes):
         error = f"each --bytes value must be in [1, 2147483647], got {args.record_bytes}"
-    elif not 1 <= args.records <= 65536:
-        error = f"--records must be in [1, 65536], got {args.records}"
+    elif not 1 <= args.records <= (1 << 31) - 1:
+        error = f"--records must fit a positive int32 count, got {args.records}"
     elif args.device < 0 or args.num_devices < 1:
         error = f"--device must be non-negative and --num-devices positive, got {args.device}, {args.num_devices}"
     elif args.warmup_iters < 0 or args.iters < 1:

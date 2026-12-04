@@ -28,7 +28,6 @@ struct HybmUrmaDeviceCopyContext {
     uint64_t importedBase;
     ock::mf::HcommBatchTransferDesc *descriptors;
     ock::mf::HcommBatchTransferDesc marker;
-    uint32_t maxRecords;
 };
 
 struct HybmUrmaDeviceCopyArgs {

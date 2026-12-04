@@ -172,7 +172,8 @@ int32_t offload_get_mapped_pool(uint64_t *base, uint64_t *rankStride);
  * in the offload host pool and the other in local device memory. The kernel
  * infers the direction on every execution, including graph replay. All four metadata pointers
  * must refer to contiguous arrays/scalars on the selected NPU. The caller guarantees that
- * count <= array capacity and count <= 65536. Serialize submissions on each pool and keep
+ * count <= array capacity. A3 SDMA and A5 URMA each process the uint32 count in one
+ * kernel per call or graph replay. Serialize submissions on each pool and keep
  * metadata, payloads and the pool alive until all referencing graphs are destroyed.
  * A2 SHARED AICPU resolves endpoints through registered pool and external memory regions;
  * register external NPU buffers before capture and use one execution stream per instance.

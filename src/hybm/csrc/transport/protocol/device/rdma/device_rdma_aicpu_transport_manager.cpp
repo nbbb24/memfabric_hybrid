@@ -19,7 +19,6 @@
 #include "vendor/vendor_api.h"
 #include "aicpu_joinable_ranks_qp_manager.h"
 #include "hybm_kernel_hepler.h"
-#include "hybm_device_copy_common.h"
 #include "hybm_stream_manager.h"
 #include "hybm_gva.h"
 #include "hybm_ptracer.h"
@@ -32,6 +31,7 @@ namespace device {
 
 constexpr uint32_t DB_DIE_ID_MASK = 0x00FF0000U;
 constexpr uint32_t DB_DIE_ID_SHIFT = 16U;
+constexpr uint32_t RDMA_DEVICE_COPY_MAX_RECORDS = 65536U;
 constexpr uint32_t ACL_STREAM_DEVICE_USE_ONLY = 0x00000020U;
 constexpr unsigned long RT_ASCEND910B1_ROCEE_BASE_ADDR = 0x2000000000UL;
 constexpr unsigned long RT_ASCEND910B1_ROCEE_VF_DB_CFG0_REG = 0x230UL;
@@ -313,7 +313,7 @@ Result RdmaAicpuTransportManager::DeviceCopy(const hybm_device_copy_params &para
     args.destinations = params.dstPtrs;
     args.sizes = params.lenPtrs;
     args.count = params.sizePtr;
-    args.maxCount = HYBM_DEVICE_COPY_MAX_RECORDS;
+    args.maxCount = RDMA_DEVICE_COPY_MAX_RECORDS;
     std::set<uint32_t> peers;
     for (uint32_t i = 0; i < args.mrCount; ++i) {
         if (args.regions[i].rank != rankId_) {

@@ -68,11 +68,10 @@ int32_t BuildUrmaDeviceCopyTile(const HybmUrmaDeviceCopyArgs &args, const HybmUr
 
 int32_t CheckUrmaDeviceCopyContext(const HybmUrmaDeviceCopyContext &ctx)
 {
-    if (ctx.capacity == 0 || ctx.capacity > ock::mf::HCOMM_BATCH_TRANSFER_MAX_DESC_NUM || ctx.maxRecords == 0 ||
-        ctx.maxRecords > HYBM_DEVICE_COPY_MAX_RECORDS || ctx.thread == 0 || ctx.channel == 0 ||
-        ctx.descriptors == nullptr || ctx.poolSize == 0 || ctx.marker.transType != ock::mf::HCOMM_TRANSFER_TYPE_READ ||
-        ctx.marker.transferInfo.read.len == 0 || ctx.marker.transferInfo.read.src == nullptr ||
-        ctx.marker.transferInfo.read.dst == nullptr) {
+    if (ctx.capacity == 0 || ctx.capacity > ock::mf::HCOMM_BATCH_TRANSFER_MAX_DESC_NUM || ctx.thread == 0 ||
+        ctx.channel == 0 || ctx.descriptors == nullptr || ctx.poolSize == 0 ||
+        ctx.marker.transType != ock::mf::HCOMM_TRANSFER_TYPE_READ || ctx.marker.transferInfo.read.len == 0 ||
+        ctx.marker.transferInfo.read.src == nullptr || ctx.marker.transferInfo.read.dst == nullptr) {
         HYBM_LOGE(BM_INVALID_PARAM, "[hybm] invalid sparse copy context, rankId=%u capacity=%u", ctx.rankId,
                   ctx.capacity);
         return BM_INVALID_PARAM;
@@ -96,10 +95,6 @@ extern "C" int32_t HybmUrmaDeviceCopy(HybmUrmaDeviceCopyArgs *args)
     }
     HybmDeviceCopyCacheRange(args->count, sizeof(*args->count), true);
     const uint32_t count = *args->count;
-    if (count > ctx.maxRecords) {
-        HYBM_LOGE(BM_INVALID_PARAM, "[hybm] device copy count=%u exceeds maxRecords=%u", count, ctx.maxRecords);
-        return BM_INVALID_PARAM;
-    }
     uint32_t startIndex = 0;
     do {
         const uint32_t tileCount = std::min(ctx.capacity, count - startIndex);

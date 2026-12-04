@@ -3480,7 +3480,6 @@ Result DeviceUrmaTransportManager::PrepareDeviceCopy(uint32_t rankId, uint64_t p
 
     auto &ctx = resources->hostContext;
     ctx.capacity = HCOMM_BATCH_TRANSFER_MAX_DESC_NUM;
-    ctx.maxRecords = HYBM_DEVICE_COPY_MAX_RECORDS;
     ctx.rankId = rankId;
     ctx.thread = rank->second.thread;
     ctx.channel = rank->second.channel;

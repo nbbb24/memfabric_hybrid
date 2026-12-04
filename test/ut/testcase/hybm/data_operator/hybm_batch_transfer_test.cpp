@@ -430,7 +430,6 @@ protected:
         context.descriptors = tile.data();
         context.marker.transType = ock::mf::HCOMM_TRANSFER_TYPE_READ;
         context.marker.transferInfo.read = {sizeof(source), &destination, &source};
-        context.maxRecords = HYBM_DEVICE_COPY_MAX_RECORDS;
         args = {&context, sources.data(), destinations.data(), lengths.data(), &count};
         for (size_t i = 0; i < sources.size(); ++i) {
             sources[i] = context.poolBase + 0x100U * (i + 1U);

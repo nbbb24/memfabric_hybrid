@@ -106,10 +106,6 @@ int32_t Transfer(const HybmSdmaDeviceCopyArgs &args, Deadline deadline)
     auto &ctx = *args.context;
     HybmDeviceCopyCacheRange(args.count, sizeof(*args.count), true);
     const auto count = *args.count;
-    if (count > HYBM_DEVICE_COPY_MAX_RECORDS) {
-        HYBM_LOGE(BM_INVALID_PARAM, "SDMA count=%u exceeds limit=%u", count, HYBM_DEVICE_COPY_MAX_RECORDS);
-        return BM_INVALID_PARAM;
-    }
     if (count == 0) {
         // An empty valid call still releases the user-stream wait.
         return Submit(ctx, 0, true, deadline);

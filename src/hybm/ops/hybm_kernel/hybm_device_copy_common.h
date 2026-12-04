@@ -7,8 +7,6 @@
 #include <cstddef>
 #include <cstdint>
 
-constexpr uint32_t HYBM_DEVICE_COPY_MAX_RECORDS = 65536;
-
 inline void HybmDeviceCopyCacheRange(const void *pointer, size_t bytes, bool invalidate)
 {
 #if defined(__aarch64__)

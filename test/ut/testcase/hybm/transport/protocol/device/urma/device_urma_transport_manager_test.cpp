@@ -5528,7 +5528,6 @@ TEST(DeviceUrmaTransportManagerTest, PrepareDeviceCopyBindsImportedPoolAndReuses
     EXPECT_EQ(context.poolSize, poolSize);
     EXPECT_EQ(context.importedBase, MOCK_IMPORTED_ADDR + offset);
     EXPECT_EQ(context.capacity, HCOMM_BATCH_TRANSFER_MAX_DESC_NUM);
-    EXPECT_EQ(context.maxRecords, HYBM_DEVICE_COPY_MAX_RECORDS);
     EXPECT_NE(context.descriptors, nullptr);
     const auto contextBytes = (sizeof(context) + 63U) & ~size_t{63U};
     EXPECT_EQ(reinterpret_cast<uintptr_t>(context.descriptors) - reinterpret_cast<uintptr_t>(deviceContext),
