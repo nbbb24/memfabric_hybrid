@@ -7,8 +7,9 @@ on:
         description: '待转测的b版本号，比如：b010'
         required: true
 
-# Job-level if can only read atomgit, vars and inputs, not env.
 env:
+  RELEASE_ALLOWED_ACTORS: ',${{ vars.RELEASE_ALLOWED_ACTORS }},'
+  RELEASE_ACTOR: ',${{ atomgit.actor }},'
   build_type: ${{ inputs.build_type }}
   AK_ASCEND: ${{ secrets.AK_ASCEND }}
   SK_ASCEND: ${{ secrets.SK_ASCEND }}
@@ -25,7 +26,7 @@ stages:
         runs-on: [self-hosted, default, arm, cpu=32]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:memfabric_version_v5
-        if: ${{ contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
+        if: ${{ contains(env.RELEASE_ALLOWED_ACTORS, env.RELEASE_ACTOR) }}
         steps:
           - name: 源码准备
             uses: checkout
@@ -114,7 +115,7 @@ stages:
         runs-on: [self-hosted, default, x86, cpu=32]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_x86:memfabric_version_v5
-        if: ${{ contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
+        if: ${{ contains(env.RELEASE_ALLOWED_ACTORS, env.RELEASE_ACTOR) }}
         steps:
           - name: 源码准备
             uses: checkout
