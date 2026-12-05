@@ -25,35 +25,24 @@ namespace offload {
  * whole-pool invariant; the verdict is spread with GroupGatherResult so every
  * rank fails together instead of timing out in a later barrier. */
 struct PoolFingerprint {
-    uint64_t poolGva;        /* whole-pool GVA base this rank sees; must be identical */
-    uint64_t reserveSize;    /* slot virtual size (= slotStride); must be identical */
-    uint64_t allocSize;      /* per-rank physical DRAM size; ranks MAY differ (each rank's own
+    uint64_t poolGva;     /* whole-pool GVA base this rank sees; must be identical */
+    uint64_t reserveSize; /* slot virtual size (= slotStride); must be identical */
+    uint64_t allocSize;   /* per-rank physical DRAM size; ranks MAY differ (each rank's own
                                 allocSize, scenario decides); diagnostic only — excluded from
                                 the identity check below */
-    uint32_t worldSize;      /* global rank total; must be identical */
-    uint32_t localWorldSize; /* ranks per machine; must be identical */
-    uint32_t globalRank;     /* self report; gathered set must be {0..worldSize-1} */
-    uint32_t socType;        /* AscendSocType value; identical across ranks */
+    uint32_t worldSize;   /* global rank total; must be identical */
+    uint32_t globalRank;  /* self report; gathered set must be {0..worldSize-1} */
+    uint32_t socType;     /* AscendSocType value; identical across ranks */
 };
 
-/* localWorldSize == 0 means "single machine": normalize to worldSize so the
- * legacy default config and an explicit localWorldSize == worldSize compare
- * equal inside the fingerprint check. */
-inline uint32_t NormalizeLocalWorldSize(uint32_t worldSize, uint32_t localWorldSize) noexcept
-{
-    return localWorldSize == 0 ? worldSize : localWorldSize;
-}
-
 inline PoolFingerprint MakePoolFingerprint(uint64_t poolGva, uint64_t reserveSize, uint64_t allocSize,
-                                           uint32_t worldSize, uint32_t localWorldSize, uint32_t globalRank,
-                                           uint32_t socType) noexcept
+                                           uint32_t worldSize, uint32_t globalRank, uint32_t socType) noexcept
 {
     PoolFingerprint fp{};
     fp.poolGva = poolGva;
     fp.reserveSize = reserveSize;
     fp.allocSize = allocSize;
     fp.worldSize = worldSize;
-    fp.localWorldSize = localWorldSize;
     fp.globalRank = globalRank;
     fp.socType = socType;
     return fp;
@@ -69,17 +58,15 @@ inline void LogPoolFingerprintMismatch(uint32_t rank, const PoolFingerprint &sel
                       << rank << ", poolGva(self): " << self.poolGva << ", poolGva(rank0): " << ref.poolGva
                       << ", reserveSize(self): " << self.reserveSize << ", reserveSize(rank0): " << ref.reserveSize
                       << ", worldSize(self): " << self.worldSize << ", worldSize(rank0): " << ref.worldSize
-                      << ", localWorldSize(self): " << self.localWorldSize
-                      << ", localWorldSize(rank0): " << ref.localWorldSize << ", socType(self): " << self.socType
-                      << ", socType(rank0): " << ref.socType);
+                      << ", socType(self): " << self.socType << ", socType(rank0): " << ref.socType);
 }
 
 /* Check the gathered fingerprints (index r = rank r's self report, as placed
  * by GroupAllGather): every layout-defining field identical (allocSize is NOT
  * one of them — each rank allocates its own physical DRAM and ranks may differ,
  * only an INFO line is emitted so mixed-size pools are visible in the logs),
- * globalRank set exactly {0..worldSize-1}. Executor-specific platform support is
- * checked before pool initialization. Pure function on the gathered array;
+ * globalRank set exactly {0..worldSize-1}. A5 MTE ranks must share one host.
+ * Pure function on the gathered array;
  * failures log the root cause here, callers only propagate. */
 inline int32_t ValidatePoolFingerprints(const PoolFingerprint *fingerprints, uint32_t rankCount) noexcept
 {
@@ -98,8 +85,7 @@ inline int32_t ValidatePoolFingerprints(const PoolFingerprint *fingerprints, uin
     for (uint32_t rank = 0; rank < rankCount; rank++) {
         const PoolFingerprint &fp = fingerprints[rank];
         bool identical = fp.poolGva == ref.poolGva && fp.reserveSize == ref.reserveSize &&
-                         fp.worldSize == ref.worldSize && fp.localWorldSize == ref.localWorldSize &&
-                         fp.socType == ref.socType;
+                         fp.worldSize == ref.worldSize && fp.socType == ref.socType;
         if (!identical) {
             LogPoolFingerprintMismatch(rank, fp, ref);
             return OFFLOAD_ERROR;

@@ -66,12 +66,8 @@ void DefineAccOffloadConfig(py::module_ &m)
             },
             "Explicit config store url of the shared pool (e.g. tcp://127.0.0.1:8500, etcd://..., reg://...), "
             "identical across ranks of one group; resolution order: this field > ASCEND_MF_STORE_URL env > derived "
-            "port 8500 + device_id // local_world_size (single machine only, requires contiguous device ids aligned "
+            "port 8500 + device_id // world_size (single machine only, requires contiguous device ids aligned "
             "to world_size)")
-        .def_readwrite("local_world_size", &offload_config_t::localWorldSize,
-                       "ranks of this machine within the pool; 0 = world_size (single machine, backward compatible). "
-                       "Must divide world_size; machine_rank = rank_id // local_world_size. A multi-machine pool "
-                       "(< world_size) accepts A2 RDMA or A3 MTE nodes")
         .def_readwrite("flags", &offload_config_t::flags, "optional flags, see OFFLOAD_FLAG_xxx");
     m.attr("OFFLOAD_FLAG_GIANT_PAGE") = py::int_(OFFLOAD_FLAG_GIANT_PAGE);
 }

@@ -187,15 +187,6 @@ int32_t AccOffloadSharedDramEntry::ValidateSharedConfig(const offload_config_t &
         OFFLOAD_LOG_ERROR("rankId out of range, rankId: " << config.rankId << ", worldSize: " << config.worldSize);
         return OFFLOAD_ERROR;
     }
-    /* machines carry a uniform rank count: machineRank = rankId / localWorldSize */
-    if (config.localWorldSize != 0 &&
-        (config.localWorldSize > config.worldSize || config.worldSize % config.localWorldSize != 0)) {
-        OFFLOAD_LOG_ERROR("invalid localWorldSize, localWorldSize: " << config.localWorldSize
-                                                                     << ", worldSize: " << config.worldSize
-                                                                     << ", rankId: " << config.rankId);
-        return OFFLOAD_ERROR;
-    }
-
     if (AlignUp(config.allocSize, GB) > AlignUp(config.reserveSize, GB)) {
         OFFLOAD_LOG_ERROR("allocSize exceeds reserveSize, allocSize: " << config.allocSize
                                                                        << ", reserveSize: " << config.reserveSize
@@ -205,28 +196,19 @@ int32_t AccOffloadSharedDramEntry::ValidateSharedConfig(const offload_config_t &
     return OFFLOAD_OK;
 }
 
-int32_t AccOffloadSharedDramEntry::ResolveStoreUrl(const offload_config_t &config)
+void AccOffloadSharedDramEntry::ResolveStoreUrl(const offload_config_t &config)
 {
     if (config.storeUrl[0] != '\0') {
         storeUrl_ = config.storeUrl;
-        return OFFLOAD_OK;
+        return;
     }
     const std::string &envUrl = mf::env::MF_CONFIG_STORE_URL;
     if (!envUrl.empty()) {
         storeUrl_ = envUrl;
-        return OFFLOAD_OK;
-    }
-    uint32_t localWorld = NormalizeLocalWorldSize(config.worldSize, config.localWorldSize);
-    if (localWorld != config.worldSize) {
-        OFFLOAD_LOG_ERROR("multi-machine pool needs an explicit store (config.storeUrl or ASCEND_MF_STORE_URL), "
-                          "rankId: "
-                          << config.rankId << ", worldSize: " << config.worldSize
-                          << ", localWorldSize: " << config.localWorldSize);
-        return OFFLOAD_ERROR;
+        return;
     }
     constexpr int portBase = 8500;
-    storeUrl_ = "tcp://127.0.0.1:" + std::to_string(portBase + config.deviceId / localWorld);
-    return OFFLOAD_OK;
+    storeUrl_ = "tcp://127.0.0.1:" + std::to_string(portBase + config.deviceId / config.worldSize);
 }
 
 int32_t AccOffloadSharedDramEntry::CreateGroupStore(const offload_config_t &config, uint32_t timeoutSeconds)
@@ -372,8 +354,9 @@ int32_t AccOffloadSharedDramEntry::JoinGroup(const offload_config_t &config, boo
     }
     auto resolved = config;
     resolved.rankId = UINT32_MAX;
-    auto ret = ResolveStoreUrl(resolved);
-    if (ret != OFFLOAD_OK || (ret = CreateGroupStore(resolved, timeoutSeconds)) != OFFLOAD_OK) {
+    ResolveStoreUrl(resolved);
+    auto ret = CreateGroupStore(resolved, timeoutSeconds);
+    if (ret != OFFLOAD_OK) {
         return ret;
     }
     ret = DiscoverMembers(contribute, owners);
@@ -418,7 +401,6 @@ int32_t AccOffloadSharedDramEntry::DiscoverMembers(bool contribute, std::vector<
         return ret;
     }
     owners.clear();
-    bool singleHost = true;
     std::set<std::pair<std::array<char, 36>, int32_t>> devices;
     for (uint32_t peer = 0; peer < members.size(); ++peer) {
         if (members[peer].soc != self.soc || !devices.emplace(members[peer].host, members[peer].device).second) {
@@ -428,14 +410,11 @@ int32_t AccOffloadSharedDramEntry::DiscoverMembers(bool contribute, std::vector<
         if (members[peer].contribute) {
             owners.push_back(peer);
         }
-        singleHost = singleHost && members[peer].host == self.host;
     }
     if (owners.empty()) {
         OFFLOAD_LOG_ERROR("shared pool has no contributors, worldSize: " << groupConfig_.worldSize);
         return OFFLOAD_ERROR;
     }
-    // Auto-ranked peers need not be contiguous; this field only selects local/cross-host backend support.
-    groupConfig_.localWorldSize = singleHost ? groupConfig_.worldSize : 1;
     return OFFLOAD_OK;
 }
 
@@ -567,8 +546,7 @@ int32_t AccOffloadSharedDramEntry::ExchangeAndValidatePoolFingerprint(const offl
     ock::mf::AscendSocType socType = ock::mf::VendorApi::Api()->GetSocName();
     PoolFingerprint self =
         MakePoolFingerprint(reinterpret_cast<uint64_t>(hostGva_), options_.maxDRAMSize, options_.hostVASpace,
-                            config.worldSize, NormalizeLocalWorldSize(config.worldSize, config.localWorldSize),
-                            config.rankId, static_cast<uint32_t>(socType));
+                            config.worldSize, config.rankId, static_cast<uint32_t>(socType));
     std::vector<PoolFingerprint> all(config.worldSize);
     auto ret = group_->GroupAllGather(reinterpret_cast<const char *>(&self), sizeof(PoolFingerprint),
                                       reinterpret_cast<char *>(all.data()), sizeof(PoolFingerprint) * config.worldSize);
@@ -603,13 +581,11 @@ int32_t AccOffloadSharedDramEntry::Initialize(const offload_config_t &input)
             return OFFLOAD_ERROR;
         }
         config.rankId = groupConfig_.rankId;
-        config.localWorldSize = groupConfig_.localWorldSize;
     }
     int32_t ret = ValidateSharedConfig(config);
     if (ret != OFFLOAD_OK) {
         return ret;
     }
-    uint32_t localWorld = NormalizeLocalWorldSize(config.worldSize, config.localWorldSize);
 
     ret = hybm_init(config.deviceId, 0);
     if (ret != OFFLOAD_OK) {
@@ -633,10 +609,10 @@ int32_t AccOffloadSharedDramEntry::Initialize(const offload_config_t &input)
 
     inited_ = true;
     OFFLOAD_LOG_INFO("shared dram entry initialized, rankId(global): "
-                     << config.rankId << ", worldSize: " << config.worldSize << ", localWorldSize: " << localWorld
-                     << ", storeUrl: " << storeUrl_ << ", poolGva: " << reinterpret_cast<uint64_t>(hostGva_)
-                     << ", deviceId: " << config.deviceId << ", base: " << reinterpret_cast<void *>(base_)
-                     << ", slotStride: " << options_.maxDRAMSize << ", localAllocSize: " << options_.hostVASpace);
+                     << config.rankId << ", worldSize: " << config.worldSize << ", storeUrl: " << storeUrl_
+                     << ", poolGva: " << reinterpret_cast<uint64_t>(hostGva_) << ", deviceId: " << config.deviceId
+                     << ", base: " << reinterpret_cast<void *>(base_) << ", slotStride: " << options_.maxDRAMSize
+                     << ", localAllocSize: " << options_.hostVASpace);
     return OFFLOAD_OK;
 }
 

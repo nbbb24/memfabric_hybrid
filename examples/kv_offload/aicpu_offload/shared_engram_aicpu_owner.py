@@ -39,7 +39,7 @@ def main():
     layout = json.loads(store.get("layout"))
     if layout["workers"] != args.workers:
         raise RuntimeError("owner --workers must match torchrun --nproc-per-node")
-    config = make_pool_config(0, world, 0, world, layout["pool_bytes"], layout["pool_bytes"], layout["store_url"])
+    config = make_pool_config(0, world, 0, layout["pool_bytes"], layout["pool_bytes"], layout["store_url"])
     pool = offload.Offload()
     try:
         require_ok(pool.initialize(config), "owner initialize")

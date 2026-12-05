@@ -68,7 +68,7 @@ protected:
 
     int32_t ValidateSharedConfig(const offload_config_t &config);
 
-    int32_t ResolveStoreUrl(const offload_config_t &config);
+    void ResolveStoreUrl(const offload_config_t &config);
 
     int32_t CreateGroupStore(const offload_config_t &config, uint32_t timeoutSeconds = 0);
 

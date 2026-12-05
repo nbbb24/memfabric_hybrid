@@ -42,9 +42,6 @@ public:
 
 protected:
     int32_t InitializePool(const offload_config_t &config) override;
-
-private:
-    int32_t ValidateBackendConfig(const offload_config_t &config) const;
 };
 
 } // namespace ock::offload

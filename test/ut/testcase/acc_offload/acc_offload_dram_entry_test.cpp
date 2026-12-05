@@ -488,11 +488,6 @@ TEST_F(AccOffloadDramEntryTest, ValidateRejectsBadSharedGeometry)
     config_.rankId = 4;
     EXPECT_NE(entry.ValidateSharedConfig(config_), OFFLOAD_OK);
     config_.rankId = 0;
-    config_.localWorldSize = 8;
-    EXPECT_NE(entry.ValidateSharedConfig(config_), OFFLOAD_OK);
-    config_.localWorldSize = 3;
-    EXPECT_NE(entry.ValidateSharedConfig(config_), OFFLOAD_OK);
-    config_.localWorldSize = 2;
     EXPECT_EQ(entry.ValidateSharedConfig(config_), OFFLOAD_OK);
 }
 
@@ -502,7 +497,7 @@ TEST_F(AccOffloadDramEntryTest, ResolveStoreUrlPrefersExplicitConfig)
     config_.storeUrl[0] = '\0';
     const char url[] = "tcp://127.0.0.1:19999";
     snprintf(config_.storeUrl, sizeof(config_.storeUrl), "%s", url);
-    EXPECT_EQ(entry.ResolveStoreUrl(config_), OFFLOAD_OK);
+    entry.ResolveStoreUrl(config_);
     EXPECT_EQ(entry.storeUrl_, url);
 }
 
@@ -514,23 +509,12 @@ TEST_F(AccOffloadDramEntryTest, ResolveStoreUrlDerivesLoopbackPortPerDeviceGroup
     AccOffloadSharedDramMteEntry entry(HYBM_ENTITY_ID_OFFLOAD_BASE);
     config_.worldSize = 4;
     config_.deviceId = 5;
-    EXPECT_EQ(entry.ResolveStoreUrl(config_), OFFLOAD_OK);
+    entry.ResolveStoreUrl(config_);
     EXPECT_EQ(entry.storeUrl_, "tcp://127.0.0.1:8501");
     config_.deviceId = 0;
     entry.storeUrl_.clear();
-    EXPECT_EQ(entry.ResolveStoreUrl(config_), OFFLOAD_OK);
+    entry.ResolveStoreUrl(config_);
     EXPECT_EQ(entry.storeUrl_, "tcp://127.0.0.1:8500");
-}
-
-TEST_F(AccOffloadDramEntryTest, ResolveStoreUrlRejectsMultiMachineWithoutExplicitStore)
-{
-    if (StoreEnvSet()) {
-        GTEST_SKIP() << "store url env is set, multi-machine rejection is unreachable";
-    }
-    AccOffloadSharedDramMteEntry entry(HYBM_ENTITY_ID_OFFLOAD_BASE);
-    config_.worldSize = 8;
-    config_.localWorldSize = 4;
-    EXPECT_NE(entry.ResolveStoreUrl(config_), OFFLOAD_OK);
 }
 
 TEST_F(AccOffloadDramEntryTest, InitializePreservesLocalGiantPagePolicy)

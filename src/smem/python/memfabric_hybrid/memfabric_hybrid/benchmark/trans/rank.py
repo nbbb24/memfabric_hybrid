@@ -69,7 +69,6 @@ class TransRank:
             config.device_id = self.device_index
             config.reserve_size = config.alloc_size = size + _ALIGNMENT
             config.world_size = self.params.world_size
-            config.local_world_size = self.params.local_rank_size
             config.rank_id = self.rank_id
             config.scene = offload.Scene.SHARED
             config.store_url = self.params.store_url

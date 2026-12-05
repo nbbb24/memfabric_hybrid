@@ -18,23 +18,18 @@ pattern so cross-rank/cross-machine reads stay verifiable; NPU-event timing
 reports per-round time and bandwidth (copies are tiny and launch-latency bound
 — raise --reads for bandwidth shapes).
 
-Pool layout: slot = global rank, machine_rank = global_rank // local_world_size.
-Multi-machine pools are A3 (Ascend910C) only — other SoCs fail at init.
-
-Two ways to drive several machines:
-1. SIMULATION (default, no --node-index): --nodes splits the ranks into virtual
-   machines on this host — exercises the multi-node code paths only.
-2. REAL multi-node (--node-index): every machine runs the same command with its
-   own --node-index/--npu-id and one shared --store-url (machine 0's ip:port);
-   there is no cross-node barrier, so the script settles a fixed internal wait
-   after the local pre-fill and before teardown.
+Each pool slot is indexed by global rank. Multi-host MTE pools require A3
+(Ascend910C). Use --ranks-per-node to give the rank counts in machine order.
+Without --node-index, all slots run on this host and the node boundaries are
+used only for reporting. On real machines, use the same layout and store URL.
 
 Usage:
   python shared_engram_offload.py                    # 1 machine, 4 ranks
   python shared_engram_offload.py --nodes 2          # simulate 2 machines
-  machine0$ python shared_engram_offload.py --nodes 2 --node-index 0 \
-             --npu-id 0,1,2,3 --store-url tcp://<machine0-ip>:8600
-  machine1$ same command with --node-index 1 (same --store-url)
+  machine0$ python shared_engram_offload.py --ranks-per-node 2 1 --node-index 0 --npu-id 0,1 \\
+             --store-url tcp://<machine0-ip>:8600
+  machine1$ python shared_engram_offload.py --ranks-per-node 2 1 --node-index 1 --npu-id 0 \\
+             --store-url tcp://<machine0-ip>:8600
 """
 
 import argparse
@@ -44,6 +39,8 @@ import multiprocessing as mp
 import random
 import sys
 import time
+from bisect import bisect_right
+from itertools import accumulate
 from typing import Optional
 
 import numpy as np
@@ -70,9 +67,12 @@ class PoolContext:
     points it at machine 0's reachable ip:port; None keeps the C++ derived-port
     path (single machine only)."""
 
-    world: int  # global rank total of the pool
-    local_world: int  # ranks per machine
+    rank_ends: tuple  # exclusive end of each node's global rank range
     store_url: Optional[str]
+
+    @property
+    def world(self):
+        return self.rank_ends[-1]
 
 
 def pool_store_desc(pool):
@@ -80,7 +80,7 @@ def pool_store_desc(pool):
 
 
 def pool_desc(pool):
-    return f"world={pool.world} local_world={pool.local_world} store={pool_store_desc(pool)}"
+    return f"world={pool.world} store={pool_store_desc(pool)}"
 
 
 def print_results(rank_id, device_id, lock=None):
@@ -135,7 +135,6 @@ def init_shared_pool(rank_id, device_id, pool, slot_bytes):
     cfg.alloc_size = slot_bytes
     cfg.world_size = pool.world
     cfg.rank_id = rank_id
-    cfg.local_world_size = pool.local_world
     if pool.store_url is not None:
         cfg.store_url = pool.store_url
     cfg.scene = offload.Scene.SHARED
@@ -144,7 +143,7 @@ def init_shared_pool(rank_id, device_id, pool, slot_bytes):
     assert hva != 0, f"rank {rank_id}: offload.malloc failed"
     pool_base = hva - rank_id * slot_bytes
     total_gva = pool.world * slot_bytes
-    who = f"rank {rank_id} / machine {rank_id // pool.local_world}.{rank_id % pool.local_world} / npu {device_id}"
+    who = f"rank {rank_id} / npu {device_id}"
     print(
         f"[{who}] slot hva=0x{hva:x}, pool gva base=0x{pool_base:x}, "
         f"entry table span {total_gva >> 30}GiB ({pool.world} slots x {slot_bytes >> 30}GiB), "
@@ -208,8 +207,8 @@ def report_read_mix(rank_id, ids, slot_bytes, pool):
     slots (the cross-machine share is the multi-node observability signal)."""
     slots = [(e * ENTRY_BYTES) // slot_bytes for e in ids]
     local = sum(1 for s in slots if s == rank_id)
-    my_machine = rank_id // pool.local_world
-    cross = sum(1 for s in slots if s // pool.local_world != my_machine)
+    my_machine = bisect_right(pool.rank_ends, rank_id)
+    cross = sum(1 for s in slots if bisect_right(pool.rank_ends, s) != my_machine)
     remote = len(slots) - local
     print(
         f"[rank {rank_id}] reads: {len(ids)} total, {remote} from remote slots "
@@ -281,14 +280,9 @@ def rank_main(rank_id, device_id, pool, args, sync, lock=None):
 def parse_args():
     parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     parser.add_argument("--npu-id", default="0,1,2,3", help="NPU ids backing the ranks (shared by virtual machines)")
-    parser.add_argument(
-        "--nodes",
-        type=int,
-        default=1,
-        help="machines of the pool, each owning an equal rank block"
-        " (one-host simulation without --node-index; multi-machine pools are A3-only — runs on other SoCs"
-        " fail at pool init; default 1 = legacy single machine)",
-    )
+    layout = parser.add_mutually_exclusive_group()
+    layout.add_argument("--nodes", type=int, default=1, help="number of nodes (equal rank counts on real machines)")
+    layout.add_argument("--ranks-per-node", type=int, nargs="+", help="rank counts in node order, e.g. 2 1")
     parser.add_argument(
         "--node-index",
         type=int,
@@ -327,84 +321,57 @@ def parse_args():
     return parser.parse_args()
 
 
-def is_legacy_single_node(args):
-    """True only for the pure single-machine default: no virtual machines, no
-    explicit store — the C++ side then derives the store port as
-    8500 + device_id // world_size, which needs contiguous npu ids."""
-    return args.nodes == 1 and args.store_port is None and args.store_url is None
-
-
-def plan_real_machines(args, npu_ids):
-    """REAL multi-node plan: this host runs only machine `--node-index`'s
-    ranks; every machine runs the same command with its own index/--npu-id and
-    the SAME --store-url (hosted by machine 0). Returns (rank assignments,
-    pools) where a rank assignment is (global rank, local npu id)."""
-    assert 0 <= args.node_index < args.nodes, f"--node-index {args.node_index} must be in [0, {args.nodes})"
-    assert args.store_url is not None and args.store_url.startswith("tcp://"), (
-        "--node-index needs --store-url tcp://<machine0-ip>:<port>, identical on every machine"
-    )
-    ranks_per_machine = len(npu_ids)
-    world = args.nodes * ranks_per_machine
-    pool = PoolContext(world, ranks_per_machine, args.store_url)
-    base_rank = args.node_index * ranks_per_machine
-    ranks = [(base_rank + k, nid) for k, nid in enumerate(npu_ids)]
-    return ranks, [pool]
-
-
-def plan_simulated(args, npu_ids):
-    """One-host simulation plan: all global ranks run on this host; --nodes
-    splits them into virtual machines sharing the npus and the loopback store."""
-    world = len(npu_ids)
-    assert world % args.nodes == 0, f"npu-id count {world} must divide evenly by --nodes {args.nodes}"
-    local_world = world // args.nodes
-    base_port = args.store_port if args.store_port is not None else DEFAULT_STORE_PORT
-    if is_legacy_single_node(args):
-        pools = [PoolContext(world, local_world, None)]
+def plan_ranks(args, npu_ids):
+    counts = args.ranks_per_node
+    if counts is None:
+        assert args.nodes >= 1, "--nodes must be positive"
+        if args.node_index is None:
+            per_node, extra = divmod(len(npu_ids), args.nodes)
+            counts = [per_node + (i < extra) for i in range(args.nodes)]
+        else:
+            counts = [len(npu_ids)] * args.nodes
+    assert all(n > 0 for n in counts), "each node needs at least one rank"
+    ends = tuple(accumulate(counts))
+    url = args.store_url
+    if args.node_index is not None:
+        node = args.node_index
+        assert 0 <= node < len(counts), "--node-index is outside the pool"
+        assert counts[node] == len(npu_ids), "--npu-id count must match this node's rank count"
+        assert url and url.startswith("tcp://"), "--node-index requires a common tcp:// store URL"
+        start = ends[node] - counts[node]
     else:
-        url = args.store_url if args.store_url is not None else f"tcp://127.0.0.1:{base_port}"
-        pools = [PoolContext(world, local_world, url)]
-    return list(enumerate(npu_ids)), pools
+        assert ends[-1] == len(npu_ids), "the simulated ranks must match the number of NPU ids"
+        start = 0
+        if url is None and (len(counts) > 1 or args.store_port is not None):
+            port = DEFAULT_STORE_PORT if args.store_port is None else args.store_port
+            url = f"tcp://127.0.0.1:{port}"
+        if url is None:
+            assert len({i // ends[-1] for i in npu_ids}) == 1, "NPU ids must resolve to the same loopback store port"
+    return list(enumerate(npu_ids, start=start)), PoolContext(ends, url)
 
 
 def main() -> int:
     args = parse_args()
     npu_ids = [int(x) for x in args.npu_id.split(",") if x.strip() != ""]
     assert npu_ids, "--npu-id got no valid id"
-    assert args.nodes >= 1, "--nodes must be >= 1"
     assert args.reads > 0, "reads must be positive"
-
+    ranks, pool = plan_ranks(args, npu_ids)
+    mode = f"one-host simulation, {len(pool.rank_ends)} node(s)"
     if args.node_index is not None:
-        ranks, pools = plan_real_machines(args, npu_ids)
-        mode = (
-            f"real {args.nodes}-machine launch, this host = machine {args.node_index} "
-            f"(global ranks {ranks[0][0]}..{ranks[-1][0]})"
-        )
-    else:
-        ranks, pools = plan_simulated(args, npu_ids)
-        world = len(npu_ids)
-        mode = f"one-host simulation, {args.nodes} simulated machine(s) x {world // args.nodes} rank(s)"
-        if is_legacy_single_node(args):
-            # store port = 8500 + device_id // world_size, so every rank must resolve
-            # the same port: the ids have to be contiguous in one world_size block
-            assert len({i // world for i in npu_ids}) == 1, (
-                f"npu ids {npu_ids} must be contiguous within one world_size={world} block"
-            )
+        mode = f"machine {args.node_index}, global ranks {ranks[0][0]}..{ranks[-1][0]}"
     # NOTE: the C++ log level is per-process; rank_main sets it in every spawned child
     print(RULE_LIGHT)
     print(
         f" shared_engram_offload (SHARED whole-GVA entry gather): npu {npu_ids}, {mode}, "
         f"{args.reads} x {ENTRY_BYTES}B entries, rounds {args.rounds}"
     )
-    for pool in pools:
-        print(f"   pool: {pool_desc(pool)}")
+    print(f"   pool: {pool_desc(pool)}")
     print(RULE_LIGHT)
 
     mp.set_start_method("spawn", force=True)
     lock = mp.Lock()  # created BEFORE spawn so children share it
-    procs = []
-    for pool in pools:
-        sync = mp.Barrier(len(ranks))  # one barrier per pool over THIS host's ranks only
-        procs += [mp.Process(target=rank_main, args=(rank, nid, pool, args, sync, lock)) for rank, nid in ranks]
+    sync = mp.Barrier(len(ranks))
+    procs = [mp.Process(target=rank_main, args=(rank, nid, pool, args, sync, lock)) for rank, nid in ranks]
     for p in procs:
         p.start()
     for p in procs:

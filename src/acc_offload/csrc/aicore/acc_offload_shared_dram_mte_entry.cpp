@@ -15,19 +15,6 @@
 
 namespace ock::offload {
 
-int32_t AccOffloadSharedDramMteEntry::ValidateBackendConfig(const offload_config_t &config) const
-{
-    const auto soc = mf::VendorApi::Api()->GetSocName();
-    const bool multiNode = config.localWorldSize != 0 && config.localWorldSize != config.worldSize;
-    if ((soc != mf::ASCEND_910C && soc != mf::ASCEND_950) || (multiNode && soc != mf::ASCEND_910C)) {
-        OFFLOAD_LOG_ERROR("unsupported shared MTE configuration, soc=" << static_cast<uint32_t>(soc)
-                                                                       << " worldSize=" << config.worldSize
-                                                                       << " localWorldSize=" << config.localWorldSize);
-        return OFFLOAD_ERROR;
-    }
-    return OFFLOAD_OK;
-}
-
 int32_t AccOffloadSharedDramMteEntry::RegisterMemory(const void *, uint64_t)
 {
     return OFFLOAD_OK;
@@ -35,22 +22,20 @@ int32_t AccOffloadSharedDramMteEntry::RegisterMemory(const void *, uint64_t)
 
 int32_t AccOffloadSharedDramMteEntry::InitializePool(const offload_config_t &config)
 {
-    auto ret = ValidateBackendConfig(config);
-    if (ret != OFFLOAD_OK) {
-        return ret;
+    const auto soc = mf::VendorApi::Api()->GetSocName();
+    if (soc != mf::ASCEND_910C && soc != mf::ASCEND_950) {
+        OFFLOAD_LOG_ERROR("unsupported shared MTE SoC: " << static_cast<uint32_t>(soc));
+        return OFFLOAD_ERROR;
     }
     // Bind custom AICPU before importing A3 REMOTE_MAP mappings into the device address space.
-    if (mf::VendorApi::Api()->GetSocName() == mf::ASCEND_910C) {
-        ret = AccOffloadLaunchApi::InitializeAicpu(config.deviceId);
+    if (soc == mf::ASCEND_910C) {
+        auto ret = AccOffloadLaunchApi::InitializeAicpu(config.deviceId);
         if (ret != OFFLOAD_OK) {
             OFFLOAD_LOG_WARN("initialize A3 custom AICPU failed, deviceId: " << config.deviceId << ", ret: " << ret);
         }
     }
-    ret = ResolveStoreUrl(config);
-    if (ret != OFFLOAD_OK) {
-        return ret;
-    }
-    ret = CreateGroupStore(config);
+    ResolveStoreUrl(config);
+    auto ret = CreateGroupStore(config);
     if (ret != OFFLOAD_OK) {
         return ret;
     }

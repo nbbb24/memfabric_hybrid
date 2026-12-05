@@ -47,40 +47,31 @@ typedef enum {
 #define OFFLOAD_ENTRY_GATHER_MAX_ENTRY_BYTES (64u * 1024u)
 
 typedef struct {
-    uint32_t deviceId;       /* Device ID to bind */
-    uint64_t reserveSize;    /* Reserved DRAM pool size in bytes (slot virtual size, whole-pool
+    uint32_t deviceId;     /* Device ID to bind */
+    uint64_t reserveSize;  /* Reserved DRAM pool size in bytes (slot virtual size, whole-pool
                                                  uniform in the multi-node SHARED pool), will be
                                                  aligned up to GB. SHARED: must be identical on every
                                                  rank — it is the pool-wide slot stride the whole-pool
                                                  GVA layout is built from (enforced by the init-time
                                                  fingerprint exchange). */
-    uint64_t allocSize;      /* Allocated local physical DRAM size in bytes, will be aligned
+    uint64_t allocSize;    /* Allocated local physical DRAM size in bytes, will be aligned
                                                  up to GB. LOCAL: must equal aligned reserveSize. SHARED: this
                                                  rank's own contribution, must be <= reserveSize. Ranks
                                                  of one SHARED pool MAY pass different values (scenarios
                                                  that need equal allocations must pass equal values
                                                  themselves — equality is caller-guaranteed, NOT
                                                  validated across ranks). */
-    uint32_t worldSize;      /* number of ranks in the group (SHARED scene): the GLOBAL rank
+    uint32_t worldSize;    /* number of ranks in the group (SHARED scene): the GLOBAL rank
                                                  total across all machines of the pool. */
-    uint32_t rankId;         /* GLOBAL rank id in the group (SHARED scene); 0 is the allocator
-                                                 and hosts the store server; slot = global rank, so
-                                                 machineRank = rankId / localWorldSize,
-                                                 localRank = rankId % localWorldSize. */
-    offload_scene_t scene;   /* LOCAL: single-card; SHARED: multi-card */
-    char storeUrl[64];       /* Explicit config store url for the shared pool rendezvous
+    uint32_t rankId;       /* Global rank and slot index in the SHARED pool; rank 0 hosts the store. */
+    offload_scene_t scene; /* LOCAL: single-card; SHARED: multi-card */
+    char storeUrl[64];     /* Explicit config store url for the shared pool rendezvous
                                                  (e.g. "tcp://127.0.0.1:8500", "etcd://...", "reg://...").
                                                  Resolution order: this field > ASCEND_MF_STORE_URL env
-                                                 > derived loopback port 8500 + deviceId / localWorldSize
+                                                 > derived loopback port 8500 + deviceId / worldSize
                                                  (single machine only; A5 SHARED AICPU with multiple ranks
                                                  requires an explicit field or environment URL). */
-    uint32_t flags;          /* optional flags, see OFFLOAD_FLAG_xxx; 0 by default */
-    uint32_t localWorldSize; /* ranks of this machine within the pool (SHARED scene); 0 = worldSize
-                                                 (single machine, backward compatible). Must divide worldSize;
-                                                 all ranks of one pool must report the same value. A
-                                                 multi-machine pool (< worldSize) supports A3 MTE, A2 AICPU,
-                                                 or A5 AICPU within one UB domain using UBC_CTP.
-                                                 A2 AICPU requires at least two local ranks. */
+    uint32_t flags;        /* optional flags, see OFFLOAD_FLAG_xxx; 0 by default */
     offload_executor_t executor = OFFLOAD_EXECUTOR_MTE;
 } offload_config_t;
 

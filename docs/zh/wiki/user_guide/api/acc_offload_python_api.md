@@ -47,7 +47,7 @@ assert pool.synchronize("table/0", error="") == 0
 
 `config` 必须设置 `scene=SHARED`、`device_id`、`store_url`、`world_size` 和所需的 `executor`。
 `join` 返回本进程的池 rank 及按 rank 升序排列的贡献者列表，后续 `initialize` 使用已分配的编号。
-`rank_id`、`local_world_size` 无需由应用设置。贡献者必须分配非零内存，消费者必须设置 `alloc_size=0`；
+`rank_id` 无需由应用设置。贡献者必须分配非零内存，消费者必须设置 `alloc_size=0`；
 所有成员的 `reserve_size` 仍需一致。`join` 不分配数据池，允许应用在获知贡献者数量后确定分片大小。
 
 `timeout_seconds` 默认 1800 秒，控制成员和后续控制面同步等待；慢启动场景可显式增大。
@@ -239,5 +239,4 @@ class OffloadConfig:
 |scene属性|内存池场景，取值参考Scene枚举，默认LOCAL|
 |executor属性|拷贝执行方式，默认Executor.MTE；Executor.AICPU支持LOCAL A3/A5、SHARED A2 RDMA及A5 URMA Engram|
 |flags属性|默认0；OFFLOAD_FLAG_GIANT_PAGE仅适用于LOCAL + MTE|
-|local_world_size属性|本机rank数；0表示world_size，必须整除world_size|
-|store_url属性|SHARED共享池的store地址。同组rank一致，不同实例独立；为空时先读取ASCEND_MF_STORE_URL，再按设备组推导端口；A5 Shared AICPU 多 rank 要求显式 URL|
+|store_url属性|SHARED共享池的store地址。同组rank一致，不同实例独立；为空时先读取ASCEND_MF_STORE_URL，再推导单机回环端口。多机需配置所有节点可达的地址；A5 Shared AICPU 多 rank 要求显式 URL|

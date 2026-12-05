@@ -143,11 +143,8 @@ void AccOffloadSharedDramAicpuEntry::ReleaseBackendResources()
 
 int32_t AccOffloadSharedDramAicpuEntry::InitializePoolRdma(const offload_config_t &config)
 {
-    auto ret = ResolveStoreUrl(config);
-    if (ret != OFFLOAD_OK) {
-        return ret;
-    }
-    ret = CreateGroupStore(config);
+    ResolveStoreUrl(config);
+    auto ret = CreateGroupStore(config);
     if (ret != OFFLOAD_OK) {
         return ret;
     }
@@ -420,10 +417,8 @@ int32_t AccOffloadSharedDramAicpuEntry::InitializePoolUrma(const offload_config_
         OFFLOAD_LOG_ERROR("shared A5 gather requires an explicit common store URL, rank=" << config.rankId);
         return OFFLOAD_ERROR;
     }
-    auto ret = ResolveStoreUrl(config);
-    if (ret == OFFLOAD_OK) {
-        ret = CreateGroupStore(config);
-    }
+    ResolveStoreUrl(config);
+    auto ret = CreateGroupStore(config);
     if (ret != OFFLOAD_OK) {
         return ret;
     }

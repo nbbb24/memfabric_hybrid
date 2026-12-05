@@ -33,12 +33,11 @@ def create_control_store(endpoint, workers, is_owner):
     return dist.TCPStore(host, int(port), workers + 1, is_owner, timedelta(minutes=10))
 
 
-def make_pool_config(rank, world, device_id, local_world, pool_bytes, alloc_bytes, store_url):
+def make_pool_config(rank, world, device_id, pool_bytes, alloc_bytes, store_url):
     config = offload.OffloadConfig()
     config.device_id = device_id
     config.world_size = world
     config.rank_id = rank
-    config.local_world_size = local_world
     config.reserve_size = pool_bytes
     config.alloc_size = alloc_bytes
     config.store_url = store_url
@@ -100,16 +99,14 @@ def main():
     args = parser.parse_args()
     rank = int(os.environ["RANK"])
     world = int(os.environ["WORLD_SIZE"])
-    local_world = int(os.environ["LOCAL_WORLD_SIZE"])
     device_id = int(os.environ["LOCAL_RANK"])
     worker_rank = rank
     workers = world
     if args.owner is not None:
-        if local_world != world:
+        if int(os.environ["LOCAL_WORLD_SIZE"]) != world:
             parser.error("independent owner mode requires all workers on one node")
         rank += 1
         world += 1
-        local_world = world
     contributors = [0] if args.owner is not None else sorted({int(item) for item in args.contributors.split(",")})
     if not contributors or contributors[0] < 0 or contributors[-1] >= world:
         parser.error("contributors must be valid global ranks")
@@ -155,7 +152,6 @@ def main():
         rank,
         world,
         device_id,
-        local_world,
         pool_bytes,
         pool_bytes if rank in contributors else 0,
         os.environ["ASCEND_MF_STORE_URL"],

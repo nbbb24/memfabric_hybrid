@@ -116,7 +116,7 @@ master-addr 等参数。torchrun 的 Gloo 进程组用于示例同步，与 offl
 | worker 2 | 2 | 3 | 2 | `alloc_size=0`，只读 |
 | worker 3 | 3 | 4 | 3 | `alloc_size=0`，只读 |
 
-offload 的 `world_size` 和 `local_world_size` 都是 5，统计参与进程数；业务 Gloo 组仍为 4 个进程。
+offload 的 `world_size` 为 5，包括 1 个 owner 和 4 个业务进程。业务 Gloo 组只包含这 4 个业务进程。
 所有进程继续沿用 Shared AICPU 初始化，每个进程创建一个 Host entity 和一个 Device entity。
 owner 只提供权重，不分配查询输出 HBM、不发起 gather，也不使用 provider/proxy 模式。
 
