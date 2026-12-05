@@ -9,7 +9,7 @@ on:
 
 env:
   build_type: ${{ inputs.build_type }}
-  PIP_EXECUTOR: ${{ vars.INTERNAL_BETA_RELEASE_ALLOWED_ACTORS }}
+  IS_RELEASE_ALLOWED: ${{ contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
   AK_ASCEND: ${{ secrets.AK_ASCEND }}
   SK_ASCEND: ${{ secrets.SK_ASCEND }}
   ASCEND_DEVCLOUD_PYPI_MANAGEMENT_URL: ${{ vars.ASCEND_DEVCLOUD_PYPI_MANAGEMENT_URL }}
@@ -25,7 +25,7 @@ stages:
         runs-on: [self-hosted, default, arm, cpu=32]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:memfabric_version_v5
-        if: ${{ contains(env.PIP_EXECUTOR, atomgit.actor) }}
+        if: ${{ env.IS_RELEASE_ALLOWED == 'true' }}
         steps:
           - name: 源码准备
             uses: checkout
@@ -114,7 +114,7 @@ stages:
         runs-on: [self-hosted, default, x86, cpu=32]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_x86:memfabric_version_v5
-        if: ${{ contains(env.PIP_EXECUTOR, atomgit.actor) }}
+        if: ${{ env.IS_RELEASE_ALLOWED == 'true' }}
         steps:
           - name: 源码准备
             uses: checkout
