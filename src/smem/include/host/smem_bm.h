@@ -60,18 +60,6 @@ void smem_bm_uninit(uint32_t flags);
 uint32_t smem_bm_get_rank_id(void);
 
 /**
- * @brief Update the config store server address and reconnect.
- *
- * Called when the config store leader has changed. The rank's config store
- * client will disconnect from the old leader and connect to the new one.
- *
- * @param ip    New leader's IP address
- * @param port  New leader's config store port
- * @return 0 on success, non-zero error code on failure
- */
-int32_t smem_bm_update_store_server(const char *ip, uint16_t port);
-
-/**
  * @brief Get the bindable upper leader address registered by the current config store leader.
  *
  * Used by upper-layer applications to discover the bindable upper leader endpoint in
@@ -308,19 +296,6 @@ uint32_t smem_bm_get_rank_id_by_gva(smem_bm_t handle, void *gva);
  * @return 0 if successful, negative value for error
  */
 int32_t smem_bm_update_store_url(const char *storeURL);
-
-/**
- * @brief Set group event handler for a BigMemory object.
- * @deprecated This API is retained as a no-op stub for binary compatibility.
- *            Group events are now handled internally by the server-driven
- *            async join scheme. The callback will never be invoked.
- *
- * @param handle  [in] BigMemory handle created by <i>smem_bm_create</i>
- * @param cb      [in] callback for group events — NOT invoked
- * @param context [in] user context — NOT passed
- * @return 0
- */
-int32_t smem_bm_set_group_event_handler(smem_bm_t handle, smem_bm_group_event_cb cb, void *context);
 
 #ifdef __cplusplus
 }

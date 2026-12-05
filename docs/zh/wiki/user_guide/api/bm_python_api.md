@@ -294,19 +294,6 @@ class BmConfig:
 |rank_id属性|用户指定的RankId，对autoRanking有效为False|
 |flags属性|预留参数|
 
-#### BmGroupEvent枚举类
-
-```python
-class BmGroupEvent(Enum):
-    JOIN_EVENT
-    LEAVE_EVENT
-```
-
-| 属性 | 含义 |
-|-----|------|
-|JOIN_EVENT|有节点加入BM组|
-|LEAVE_EVENT|有节点退出BM组|
-
 #### BmDataOpType枚举类
 
 ```python
@@ -335,7 +322,6 @@ class BigMemory:
     def unregister(addr) -> int:
     def copy_data(src_ptr, dst_ptr, size, type, flags = 0, stream = 0) -> int:
     def copy_data_batch(src_addrs, dst_addrs, sizes, count, type, flags, stream = 0) -> int:
-    def set_group_event_handler(cb) -> int:
     def get_rank_id_by_gva(gva) -> int:
     def wait() -> int:
 
@@ -374,8 +360,6 @@ class BigMemory:
 | copy_data参数flags(int)        | optional flags                                  |
 | copy_data参数stream(int)        | 提交到的流对象，默认0                            |
 | copy_data_batch方法            | 批量拷贝数据对象。HYBM 显式方向入口保留空地址和零长度检查，地址类型及方向校验仅在后端失败后逐条执行，用于诊断；不重试或覆盖后端原始错误码。调用方须保证条目符合指定方向，失败时不保证回滚。后端 GVA 转换及调用失败检查保留，`AUTO` 方向仍逐条分类分组。 |
-| set_group_event_handler方法     | 注册组事件回调函数                               |
-| set_group_event_handler参数cb   | 回调函数，签名 cb(rank_id: int, event: BmGroupEvent) |
 | get_rank_id_by_gva方法          | 根据GVA获取rank ID                                |
 | get_rank_id_by_gva参数gva       | 全局虚拟地址                                       |
 | wait方法                        | 等待异步操作完成                                    |

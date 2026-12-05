@@ -131,16 +131,6 @@ public:
 
     bool DetachConsumerCallbacks(uint64_t timeoutMs) noexcept;
 
-    const std::string &GetServerIp() const noexcept
-    {
-        return serverIp_;
-    }
-
-    uint16_t GetServerPort() const noexcept
-    {
-        return serverPort_;
-    }
-
     // return started
     bool SetServerInfo(const std::string &ip, uint16_t port)
     {

@@ -502,10 +502,6 @@ void DefineBmConfig(py::module_ &m)
         .value("DEVICE", SMEM_MEM_TYPE_DEVICE, "memory type is on global DEVICE side.")
         .value("HOST", SMEM_MEM_TYPE_HOST, "memory type is on global HOST side.");
 
-    py::enum_<smem_bm_group_event_t>(m, "BmGroupEvent")
-        .value("JOIN_EVENT", SMEM_GROUP_EVENT_JOIN)
-        .value("LEAVE_EVENT", SMEM_GROUP_EVENT_LEAVE);
-
     py::enum_<smem_bm_copy_type>(m, "BmCopyType")
         .value("L2G", SMEMB_COPY_L2G, "copy data from local hbm to global space")
         .value("G2L", SMEMB_COPY_G2L, "copy data from global space to local hbm")
@@ -793,21 +789,7 @@ Returns:
              py::arg("src_addrs"), py::arg("dst_addrs"), py::arg("sizes"), py::arg("count"), py::arg("type"),
              py::arg("flags") = 0, py::arg("stream") = 0, R"(cop data with batch.)")
         .def("wait", &BigMemory::Wait, py::call_guard<py::gil_scoped_release>(), R"(
-Wait all issued async copy(s) finish.)")
-        .def(
-            // clang-format off
-        "set_group_event_handler",
-        [](BigMemory &self, const std::function<void(uint32_t, smem_bm_group_event_t)> &cb) {
-            (void)self;
-            (void)cb;
-            PyErr_WarnEx(PyExc_DeprecationWarning,
-                         "BigMemory.set_group_event_handler is deprecated. "
-                         "Group events are now handled by the server-driven async scheme. "
-                         "The callback will never be invoked.",
-                         1);
-        },
-            // clang-format on
-            R"(Set group event handler (DEPRECATED — no-op, callback is never invoked).)");
+Wait all issued async copy(s) finish.)");
 }
 } // namespace
 

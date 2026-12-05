@@ -287,66 +287,6 @@ Result SmemBmEntryManager::UpdateStoreUrl(const std::string &storeURL)
     return SM_OK;
 }
 
-Result SmemBmEntryManager::UpdateStoreServer(const std::string &newServerIp, uint16_t newServerPort) noexcept
-{
-    std::lock_guard<std::mutex> guard(entryMutex_);
-    if (confStore_ == nullptr) {
-        SM_LOG_ERROR("UpdateStoreServer: confStore_ is null, not initialized");
-        return SM_ERROR;
-    }
-
-    // Unwrap PrefixConfigStore → TcpConfigStore
-    auto coreStore = confStore_->GetCoreStore();
-    auto tcpStore = dynamic_cast<TcpConfigStore *>(coreStore.Get());
-    if (tcpStore == nullptr) {
-        SM_LOG_ERROR("UpdateStoreServer: failed to get TcpConfigStore from confStore_");
-        return SM_ERROR;
-    }
-
-    SM_LOG_INFO("UpdateStoreServer: switching to " << newServerIp << ":" << newServerPort);
-    bool wasStarted = tcpStore->SetServerInfo(newServerIp, newServerPort);
-    if (wasStarted) {
-        // Already started — reconnect to the new address
-        auto ret = tcpStore->ReConnectAfterBroken(-1);
-        if (ret != SM_OK) {
-            SM_LOG_ERROR("UpdateStoreServer: ReConnectAfterBroken failed, ret=" << ret);
-            return ret;
-        }
-        SM_LOG_INFO("UpdateStoreServer: reconnected to " << newServerIp << ":" << newServerPort);
-    } else {
-        SM_LOG_WARN("UpdateStoreServer: store not yet started, address updated for future ClientStart");
-    }
-
-    // Update storeURL_ to reflect the new target
-    storeUrlExtraction_.ExtractIpPortFromUrl("tcp://" + newServerIp + ":" + std::to_string(newServerPort));
-    return SM_OK;
-}
-
-Result SmemBmEntryManager::GetStoreServerInfo(std::string &ip, uint16_t *port) const noexcept
-{
-    if (confStore_ == nullptr) {
-        SM_LOG_ERROR("GetStoreServerInfo: confStore_ is null, not initialized");
-        return SM_ERROR;
-    }
-
-    auto coreStore = confStore_->GetCoreStore();
-    auto *tcpStore = dynamic_cast<TcpConfigStore *>(coreStore.Get());
-    if (tcpStore == nullptr) {
-        SM_LOG_ERROR("GetStoreServerInfo: underlying store is not TcpConfigStore");
-        return SM_ERROR;
-    }
-
-    ip = tcpStore->GetServerIp();
-    if (ip.empty()) {
-        SM_LOG_ERROR("GetStoreServerInfo: server IP is empty");
-        return SM_ERROR;
-    }
-    *port = tcpStore->GetServerPort();
-
-    SM_LOG_INFO("GetStoreServerInfo: ip=" << ip << ", port=" << *port);
-    return SM_OK;
-}
-
 Result SmemBmEntryManager::ReadBindableLeaderAddress(const StorePtr &store, std::string &ip, uint16_t *port) noexcept
 {
     if (store == nullptr) {

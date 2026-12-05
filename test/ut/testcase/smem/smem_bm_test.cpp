@@ -2311,18 +2311,6 @@ TEST_F(SmemBmTest, smem_bm_get_bindable_leader_address_null_params)
     EXPECT_EQ(smem_bm_get_bindable_leader_address(ip, sizeof(ip), nullptr), ock::smem::SM_INVALID_PARAM);
 }
 
-// smem_bm_update_store_server with null ip
-TEST_F(SmemBmTest, smem_bm_update_store_server_null_ip)
-{
-    EXPECT_EQ(smem_bm_update_store_server(nullptr, 0), ock::smem::SM_INVALID_PARAM);
-}
-
-// smem_bm_set_group_event_handler is a retained no-op stub (deprecated async scheme)
-TEST_F(SmemBmTest, smem_bm_set_group_event_handler_noop_stub)
-{
-    EXPECT_EQ(smem_bm_set_group_event_handler(nullptr, nullptr, nullptr), ock::smem::SM_OK);
-}
-
 // UT-04: IPv4 uses the first word, IPv6 fills all four words; both stay in network byte order.
 TEST_F(SmemBmTest, NodeIdentityIpEncoding)
 {
