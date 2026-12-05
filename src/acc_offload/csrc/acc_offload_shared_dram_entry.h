@@ -50,8 +50,8 @@ public:
 
     int32_t RegisterEntryTable(uint32_t entryBytes, uint32_t rowsPerSlot) override;
 
-    int32_t JoinGroup(const offload_config_t &config, bool contribute, const std::string &identity,
-                      uint32_t timeoutSeconds, uint32_t &rank, std::vector<uint32_t> &owners);
+    int32_t JoinGroup(const offload_config_t &config, bool contribute, uint32_t timeoutSeconds, uint32_t &rank,
+                      std::vector<uint32_t> &owners);
 
     int32_t Synchronize(const std::string &tag, const std::string &error);
 

@@ -181,20 +181,17 @@ void DefineAccOffloadInstanceApi(py::module_ &m)
     cls.def(py::init<>());
     cls.def(
         "join",
-        [](AccOffloadEntryManager &self, const offload_config_t &config, bool contribute, const std::string &identity,
-           uint32_t timeoutSeconds) {
+        [](AccOffloadEntryManager &self, const offload_config_t &config, bool contribute, uint32_t timeoutSeconds) {
             uint32_t rank = UINT32_MAX;
             std::vector<uint32_t> owners;
-            if (self.JoinGroup(config, contribute, identity, timeoutSeconds, rank, owners) != 0) {
-                throw std::runtime_error(
-                    "MemFabric pool join failed; check native logs for membership/layout mismatch");
+            if (self.JoinGroup(config, contribute, timeoutSeconds, rank, owners) != 0) {
+                throw std::runtime_error("MemFabric pool join failed; check native logs for details");
             }
             return std::make_pair(rank, owners);
         },
-        py::call_guard<py::gil_scoped_release>(), py::arg("config"), py::arg("contribute"), py::arg("identity"),
+        py::call_guard<py::gil_scoped_release>(), py::arg("config"), py::arg("contribute"),
         py::arg("timeout_seconds") = 1800,
-        "Join a fixed SHARED group before initialize; return the auto-assigned rank and ordered contributor ranks. "
-        "All participants must provide the same opaque layout/checkpoint identity.");
+        "Join a fixed SHARED group before initialize; return the auto-assigned rank and ordered contributor ranks.");
     cls.def("synchronize", &AccOffloadEntryManager::Synchronize, py::call_guard<py::gil_scoped_release>(),
             py::arg("tag"), py::arg("error") = "",
             "Wait for every participant at the same step; return failure on any participant's error. "

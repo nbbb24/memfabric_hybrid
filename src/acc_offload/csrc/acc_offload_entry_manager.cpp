@@ -68,8 +68,8 @@ int32_t AccOffloadEntryManager::Initialize(const offload_config_t &config)
     return OFFLOAD_OK;
 }
 
-int32_t AccOffloadEntryManager::JoinGroup(const offload_config_t &config, bool contribute, const std::string &identity,
-                                          uint32_t timeoutSeconds, uint32_t &rank, std::vector<uint32_t> &owners)
+int32_t AccOffloadEntryManager::JoinGroup(const offload_config_t &config, bool contribute, uint32_t timeoutSeconds,
+                                          uint32_t &rank, std::vector<uint32_t> &owners)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if (entry_ != nullptr || config.scene != OFFLOAD_SCENE_SHARED) {
@@ -84,7 +84,7 @@ int32_t AccOffloadEntryManager::JoinGroup(const offload_config_t &config, bool c
     executor_ = config.executor;
     deviceId_ = config.deviceId;
     ret = static_cast<AccOffloadSharedDramEntry *>(entry_.get())
-              ->JoinGroup(config, contribute, identity, timeoutSeconds, rank, owners);
+              ->JoinGroup(config, contribute, timeoutSeconds, rank, owners);
     if (ret != OFFLOAD_OK) {
         entry_->UnInitialize();
         entry_.reset();

@@ -309,7 +309,7 @@ TEST_F(AccOffloadDramEntryTest, SharedAutoRankReusesGroupAndReportsLoadFailure)
         .will(returnValue(OFFLOAD_OK));
     uint32_t rank = UINT32_MAX;
     std::vector<uint32_t> owners;
-    ASSERT_EQ(entry.JoinGroup(config_, true, "checkpoint-a/layout", 5, rank, owners), OFFLOAD_OK);
+    ASSERT_EQ(entry.JoinGroup(config_, true, 5, rank, owners), OFFLOAD_OK);
     EXPECT_EQ(rank, 0U);
     EXPECT_EQ(owners, std::vector<uint32_t>({0}));
     EXPECT_EQ(gInitCount, 0U);
@@ -333,10 +333,10 @@ TEST_F(AccOffloadDramEntryTest, SharedJoinWithoutContributorReleasesStore)
         .will(returnValue(OFFLOAD_OK));
     uint32_t rank = UINT32_MAX;
     std::vector<uint32_t> owners;
-    EXPECT_NE(entry.JoinGroup(config_, false, "checkpoint-a/layout", 5, rank, owners), OFFLOAD_OK);
+    EXPECT_NE(entry.JoinGroup(config_, false, 5, rank, owners), OFFLOAD_OK);
     entry.UnInitialize();
     EXPECT_EQ(gInitCount, 0U);
-    EXPECT_EQ(entry.JoinGroup(config_, true, "checkpoint-a/layout", 5, rank, owners), OFFLOAD_OK);
+    EXPECT_EQ(entry.JoinGroup(config_, true, 5, rank, owners), OFFLOAD_OK);
     entry.UnInitialize();
 }
 
@@ -350,7 +350,7 @@ TEST_F(AccOffloadDramEntryTest, SharedJoinedContributionCannotChangeAtAllocation
         .will(returnValue(OFFLOAD_OK));
     uint32_t rank = UINT32_MAX;
     std::vector<uint32_t> owners;
-    ASSERT_EQ(entry.JoinGroup(config_, true, "checkpoint-a/layout", 5, rank, owners), OFFLOAD_OK);
+    ASSERT_EQ(entry.JoinGroup(config_, true, 5, rank, owners), OFFLOAD_OK);
     config_.allocSize = 0;
     EXPECT_NE(entry.Initialize(config_), OFFLOAD_OK);
     EXPECT_EQ(gInitCount, 0U);

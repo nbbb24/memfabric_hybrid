@@ -36,7 +36,7 @@ LOCAL要求GB对齐后的 `alloc_size` 与 `reserve_size` 相等；SHARED以 `re
 不需要应用建立 Python TCPStore、指定 rank 或按 Host 排列 rank。
 
 ```python
-rank, owners = pool.join(config, contribute, identity, timeout_seconds=1800)
+rank, owners = pool.join(config, contribute, timeout_seconds=1800)
 # 根据 len(owners) 计算每个贡献者的表分片大小。
 config.reserve_size = slot_bytes
 config.alloc_size = slot_bytes if contribute else 0
@@ -50,8 +50,6 @@ assert pool.synchronize("table/0", error="") == 0
 `rank_id`、`local_world_size` 无需由应用设置。贡献者必须分配非零内存，消费者必须设置 `alloc_size=0`；
 所有成员的 `reserve_size` 仍需一致。`join` 不分配数据池，允许应用在获知贡献者数量后确定分片大小。
 
-`identity` 是不透明的非空字符串，所有成员必须相同；应用应将布局、数据类型及不可变 checkpoint
-标识包含在其中。MemFabric 在分配数据池前校验它，不读取或计算模型权重的哈希。
 `timeout_seconds` 默认 1800 秒，控制成员和后续控制面同步等待；慢启动场景可显式增大。
 它是每次操作的等待超时，不是整个服务启动期限，框架的引擎启动超时也应相应配置。
 

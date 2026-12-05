@@ -360,13 +360,12 @@ int32_t AccOffloadSharedDramEntry::GatherStrings(const std::string &value, std::
     return OFFLOAD_OK;
 }
 
-int32_t AccOffloadSharedDramEntry::JoinGroup(const offload_config_t &config, bool contribute,
-                                             const std::string &identity, uint32_t timeoutSeconds, uint32_t &rank,
-                                             std::vector<uint32_t> &owners)
+int32_t AccOffloadSharedDramEntry::JoinGroup(const offload_config_t &config, bool contribute, uint32_t timeoutSeconds,
+                                             uint32_t &rank, std::vector<uint32_t> &owners)
 {
     std::lock_guard<std::mutex> lock(mutex_);
     if (group_ != nullptr || config.worldSize == 0 || config.worldSize > MAX_RANK_COUNT || config.storeUrl[0] == '\0' ||
-        identity.empty() || identity.size() > 64 * 1024 || timeoutSeconds == 0 || timeoutSeconds > INT32_MAX) {
+        timeoutSeconds == 0 || timeoutSeconds > INT32_MAX) {
         OFFLOAD_LOG_ERROR("invalid shared pool join, worldSize: " << config.worldSize
                                                                   << ", timeout: " << timeoutSeconds);
         return OFFLOAD_ERROR;
@@ -376,17 +375,6 @@ int32_t AccOffloadSharedDramEntry::JoinGroup(const offload_config_t &config, boo
     auto ret = ResolveStoreUrl(resolved);
     if (ret != OFFLOAD_OK || (ret = CreateGroupStore(resolved, timeoutSeconds)) != OFFLOAD_OK) {
         return ret;
-    }
-    std::vector<std::string> identities;
-    ret = GatherStrings(identity, identities);
-    if (ret != OFFLOAD_OK) {
-        return ret;
-    }
-    for (uint32_t peer = 0; peer < identities.size(); ++peer) {
-        if (identities[peer] != identity) {
-            OFFLOAD_LOG_ERROR("pool layout/checkpoint differs, rank: " << groupConfig_.rankId << ", peer: " << peer);
-            return OFFLOAD_ERROR;
-        }
     }
     ret = DiscoverMembers(contribute, owners);
     if (ret != OFFLOAD_OK) {

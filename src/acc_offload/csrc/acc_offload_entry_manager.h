@@ -36,8 +36,8 @@ public:
 
     int32_t Initialize(const offload_config_t &config);
 
-    int32_t JoinGroup(const offload_config_t &config, bool contribute, const std::string &identity,
-                      uint32_t timeoutSeconds, uint32_t &rank, std::vector<uint32_t> &owners);
+    int32_t JoinGroup(const offload_config_t &config, bool contribute, uint32_t timeoutSeconds, uint32_t &rank,
+                      std::vector<uint32_t> &owners);
 
     int32_t Synchronize(const std::string &tag, const std::string &error);
 
