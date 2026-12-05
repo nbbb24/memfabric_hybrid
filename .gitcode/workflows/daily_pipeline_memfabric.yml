@@ -5,8 +5,8 @@ on:
     - cron: "00 22 * * *"
   workflow_dispatch:
 
+# Job-level if can only read atomgit, vars and inputs, not env.
 env:
-  IS_RELEASE_ALLOWED: ${{ atomgit.event_name == 'schedule' || contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
   AK_ASCEND: ${{ secrets.AK_ASCEND }}
   SK_ASCEND: ${{ secrets.SK_ASCEND }}
   AK_MIRRORS: ${{ secrets.AK_MIRRORS }}
@@ -24,7 +24,7 @@ stages:
         runs-on: [self-hosted, default, arm, cpu=32]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:memfabric_version_v5
-        if: ${{ env.IS_RELEASE_ALLOWED == 'true' }}
+        if: ${{ atomgit.event_name == 'schedule' || atomgit.event_name == 'Scheduler' || contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
         steps:
           - name: 源码准备
             uses: checkout
@@ -95,7 +95,7 @@ stages:
         runs-on: [self-hosted, default, x86, cpu=32]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_x86:memfabric_version_v5
-        if: ${{ env.IS_RELEASE_ALLOWED == 'true' }}
+        if: ${{ atomgit.event_name == 'schedule' || atomgit.event_name == 'Scheduler' || contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
         steps:
           - name: 源码准备
             uses: checkout
@@ -167,7 +167,7 @@ stages:
     jobs:
       Test_memfabric_smoke:
         name: Test_memfabric_smoke
-        if: ${{ env.IS_RELEASE_ALLOWED == 'true' }}
+        if: ${{ atomgit.event_name == 'schedule' || atomgit.event_name == 'Scheduler' || contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
         uses: .gitcode/workflows/.e2e_memfabric.yml
 
   stage_3:
@@ -178,7 +178,7 @@ stages:
         runs-on: [ self-hosted, default, arm, cpu=32 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:memfabric_version_v5
-        if: ${{ env.IS_RELEASE_ALLOWED == 'true' }}
+        if: ${{ atomgit.event_name == 'schedule' || atomgit.event_name == 'Scheduler' || contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
         steps:
           - name: 源码准备
             uses: checkout
@@ -225,7 +225,7 @@ stages:
         runs-on: [ self-hosted, default, x86, cpu=32 ]
         container:
           image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_x86:memfabric_version_v5
-        if: ${{ env.IS_RELEASE_ALLOWED == 'true' }}
+        if: ${{ atomgit.event_name == 'schedule' || atomgit.event_name == 'Scheduler' || contains(format(',{0},', vars.RELEASE_ALLOWED_ACTORS), format(',{0},', atomgit.actor)) }}
         steps:
           - name: 源码准备
             uses: checkout
