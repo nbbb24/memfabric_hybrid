@@ -21,7 +21,6 @@ jobs:
       - name: 源码准备
         uses: checkout
         with:
-          ref: ${{ atomgit.ref }}
           submodules: false
 
       - name: 下载临时目录软件包
@@ -72,7 +71,6 @@ jobs:
       - name: 源码准备
         uses: checkout
         with:
-          ref: ${{ atomgit.ref }}
           submodules: false
 
       - name: 下载临时目录软件包
