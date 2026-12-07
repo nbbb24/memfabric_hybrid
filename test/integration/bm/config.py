@@ -19,11 +19,13 @@ PROTOCOL_DATA_OP_TYPE = {
     "device_rdma": "DEVICE_RDMA",
     "device_sdma": "SDMA",
     "device_urma": "DEVICE_URMA",
+    "host_tcp": "HOST_TCP",
 }
 SUPPORTED = [
     {"protocol": "device_rdma", "pool": "dram", "chips": ["A2"], "implemented": True},
     {"protocol": "device_sdma", "pool": "dram", "chips": ["A3"], "implemented": True},
     {"protocol": "device_urma", "pool": "dram", "chips": ["A5"], "implemented": True},
+    {"protocol": "host_tcp", "pool": "dram", "chips": ["A2", "A3", "A5"], "implemented": True},
 ]
 COMMON = {
     "protocol": "",

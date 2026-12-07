@@ -35,10 +35,10 @@
 | NPU 内存访问、设备传输和相关样例 | 对应昇腾设备、CANN、驱动及所需互联环境 |
 | Host RDMA / Host URMA 和跨节点传输 | 对应网卡、驱动、通信库及所需节点；RDMA 编译还需开发依赖 |
 
-UT 环境可使用以下多 Python 容器镜像：
+UT 环境可按架构选择容器镜像。
 
-- ARM：`swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:multi_python_v2`
-- x86：`swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_x86:multi_python_v2`
+- ARM：`swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:memfabric_version_v5`
+- x86：`swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_x86:memfabric_version_v5`
 
 `XPU_TYPE=NONE` 表示不使用 NPU/GPU，并不表示所有功能都不需要通信组件或专用网卡。
 例如 Host RDMA、Host URMA 的真机验证仍依赖对应硬件；跨节点验证也需要准备相应节点和网络。

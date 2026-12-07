@@ -244,7 +244,7 @@ stages :
         if: ${{ jobs.filter_check.outputs.docs_only != 'true' }}
         runs-on: [ self-hosted, default, arm, cpu=32 ]
         container:
-          image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:multi_python_v2
+          image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:memfabric_version_v5
         env:
           py_version: "cp311-cp311"
         steps:
@@ -260,7 +260,6 @@ stages :
 
           - name: Run Unit Tests
             run: |
-              mv /usr/bin/patchelf /usr/bin/patchelf.bak
               export PYTHON_HOME=/opt/python/${py_version}
               export PATH=/opt/python/${py_version}/bin:/usr/bin:$PATH
               export CMAKE_PREFIX_PATH=$PYTHON_HOME

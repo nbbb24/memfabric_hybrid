@@ -51,13 +51,17 @@ jobs:
           set -ex
           set -o pipefail
 
+          export PYTHON_HOME=/opt/python/${py_version}
+          export PATH=/opt/python/${py_version}/bin:/usr/bin:$PATH
           source /usr/local/Ascend/ascend-toolkit/set_env.sh
           cd ${WORKSPACE}/
 
           # 运行冒烟用例
           npu-smi info || true
           export ASCEND_RT_VISIBLE_DEVICES=0,1
-          pytest test/integration -v -s 2>&1
+          pytest test/integration -v -s
+          echo "开始执行 BM host_tcp 冒烟用例"
+          pytest test/integration/bm/copy_data/test_copy_data_001.py -v -s --bm-protocol host_tcp
   JOB_memfabric_smoke_a3:
     name: Test_memfabric_smoke_a3
     timeout-minutes: 15
@@ -111,4 +115,4 @@ jobs:
           # 运行冒烟用例
           npu-smi info || true
           export ASCEND_RT_VISIBLE_DEVICES=0,1
-          pytest test/integration -v -s 2>&1
+          pytest test/integration -v -s
