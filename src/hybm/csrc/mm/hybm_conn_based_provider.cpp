@@ -40,6 +40,7 @@
 #include "hybm_logger.h"
 #include "hybm_numa_util.h"
 #include "hybm_shm_util.h"
+#include "hybm_stream_manager.h"
 #include "hybm_va_manager.h"
 #include "mf_env_define.h"
 #include "mf_env_util.h"
@@ -196,6 +197,58 @@ Result HybmConnBasedSegment::MapProviderShmAt(const std::string &shmPath, int fd
 
 // Restore this rank at localVirtualBase_, rather than the global rank-zero base.
 // Reserve only the formerly mapped range; leave the rest of the rank window intact.
+std::optional<Result> HybmConnBasedSegment::TryLocalUrmaBatch(hybm_batch_copy_params &params,
+                                                              hybm_data_copy_direction direction, void *stream) noexcept
+{
+    const bool read = direction == HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE;
+    if ((!read && direction != HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST) || params.batchSize < HYBM_LCOPY_MIN_BATCH ||
+        params.batchSize > HYBM_LCOPY_MAX_BATCH) {
+        return std::nullopt;
+    }
+
+    // 同步拷贝完成前保持 SHM 映射和引擎注册有效。
+    std::shared_lock<std::shared_mutex> mappingLock(mutex_);
+    const auto provider = importedProviders_.find(localProviderRank_);
+    if (!IsHostProxy() || localShmBase_ == nullptr || provider == importedProviders_.end()) {
+        return std::nullopt;
+    }
+    const auto &slice = provider->second;
+    auto **host = read ? params.sources : params.destinations;
+    for (uint32_t i = 0; i < params.batchSize; ++i) {
+        const uint64_t offset = reinterpret_cast<uint64_t>(host[i]) - slice.gva;
+        if (offset >= slice.size || params.dataSizes[i] > UINT32_MAX || params.dataSizes[i] > slice.size - offset) {
+            return std::nullopt;
+        }
+    }
+    if (stream == nullptr) {
+        stream = HybmStreamManager::GetThreadAclStream();
+        if (stream == nullptr) {
+            return std::nullopt;
+        }
+    }
+
+    auto *hostBase = localShmBase_ + (slice.gva - GetProviderGvaBase(localProviderRank_));
+    {
+        std::lock_guard<std::mutex> initLock(localCopyInitMutex_);
+        if (!localCopy_) {
+            hybm_lcopy_config_t config{};
+            config.deviceId = static_cast<uint32_t>(HybmGetInitDeviceId());
+            config.link = HYBM_COPY_BY_URMA;
+            config.hostAddr = hostBase;
+            config.hostSize = slice.size;
+            localCopy_.emplace().Init(config);
+        }
+        if (!localCopy_->HasUrmaEngine()) {
+            return std::nullopt;
+        }
+    }
+    for (uint32_t i = 0; i < params.batchSize; ++i) {
+        host[i] = hostBase + (reinterpret_cast<uint64_t>(host[i]) - slice.gva);
+    }
+    return localCopy_->BatchCopy(params.destinations, const_cast<const void **>(params.sources), params.dataSizes,
+                                 params.batchSize, read ? HYBM_COPY_HOST_TO_DEVICE : HYBM_COPY_DEVICE_TO_HOST, stream);
+}
+
 Result HybmConnBasedSegment::UnmapLocalProviderRegionAsReserved() noexcept
 {
     if (localShmBase_ == nullptr) {
@@ -203,6 +256,15 @@ Result HybmConnBasedSegment::UnmapLocalProviderRegionAsReserved() noexcept
     }
     void *base = localShmBase_;
     const uint64_t mapLen = localShmSize_;
+    localCopy_.reset();
+    if (localShmHalRegistered_) {
+        const auto ret = DlHalApi::HalHostUnregisterEx(base, logicDeviceId_, HOST_MEM_MAP_DEV);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("unregister proxy SHM failed, base:" << base << " device:" << logicDeviceId_
+                                                              << " ret:" << ret);
+        }
+        localShmHalRegistered_ = false;
+    }
     auto ret = ReleaseProviderMapping(base, mapLen, options_.enable56BitsGva);
     if (ret != BM_OK) {
         return ret;
@@ -380,7 +442,6 @@ Result HybmConnBasedSegment::MapLocalProviderShmInternal(const HostExportInfo &i
     if (ret != BM_OK) {
         return ret;
     }
-    // 只登记地址转换关系，设备地址（dva）填 0 由传输层维护；不做整块池注册。
     const uint64_t hostVa = reinterpret_cast<uint64_t>(base) + offset;
     ret = HybmVaManager::GetInstance().AddVaInfo({info.gva, 0, hostVa, info.size, HYBM_MEM_TYPE_HOST}, false,
                                                  AddressOwnership::Imported);
@@ -391,6 +452,19 @@ Result HybmConnBasedSegment::MapLocalProviderShmInternal(const HostExportInfo &i
         return ret;
     }
 
+    constexpr auto shmUrmaMask = HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_URMA;
+    if (socType_ == AscendSocType::ASCEND_950 && (options_.dataOpType & shmUrmaMask) == shmUrmaMask) {
+        void *dva = nullptr;
+        ret = DlHalApi::HalHostRegister(base, mapSize, HOST_MEM_MAP_DEV, logicDeviceId_, &dva);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("register proxy SHM failed, base:" << base << " size:" << mapSize
+                                                            << " device:" << logicDeviceId_ << " ret:" << ret);
+            HybmVaManager::GetInstance().RemoveOneVaInfo(info.gva);
+            (void)ReleaseProviderMapping(base, mapSize, options_.enable56BitsGva);
+            return ret;
+        }
+        localShmHalRegistered_ = true;
+    }
     localShmBase_ = reinterpret_cast<uint8_t *>(base);
     localShmSize_ = mapSize;
     providerShmDev_ = file.dev;

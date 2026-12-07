@@ -1827,6 +1827,62 @@ TEST_F(HybmEntityDefaultTest, InitDataOperator_SelectsSupportedDramOperator)
     }
 }
 
+TEST_F(HybmEntityDefaultTest, InitDataOperator_AutomaticallySelectsA5ShmUrmaOnly)
+{
+    constexpr auto shmUrma = static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_URMA);
+    struct TestCase {
+        ock::mf::AscendSocType soc;
+        hybm_data_op_type protocol;
+        bool optimized;
+    };
+    const TestCase cases[] = {
+        {ock::mf::AscendSocType::ASCEND_950, shmUrma, true},
+        {ock::mf::AscendSocType::ASCEND_910B, shmUrma, false},
+        {ock::mf::AscendSocType::ASCEND_910C, shmUrma, false},
+        {ock::mf::AscendSocType::ASCEND_910B,
+         static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_RDMA), false},
+        {ock::mf::AscendSocType::ASCEND_910C,
+         static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_RDMA), false},
+        {ock::mf::AscendSocType::ASCEND_950, HYBM_DOP_TYPE_DEVICE_URMA, false},
+        {ock::mf::AscendSocType::ASCEND_950,
+         static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_RDMA), false},
+        {ock::mf::AscendSocType::ASCEND_950, HYBM_DOP_TYPE_HOST_SHM, false},
+    };
+    for (const auto &testCase : cases) {
+        GlobalMockObject::reset();
+        MOCKER_CPP(&ock::mf::HostComposeDataOp::Initialize, ock::mf::Result(*)(ock::mf::HostComposeDataOp *))
+            .stubs()
+            .will(returnValue(BM_OK));
+        MOCKER_CPP(&ock::mf::AscendApiImpl::GetSocName, ock::mf::AscendSocType(*)(ock::mf::AscendApiImpl *))
+            .stubs()
+            .will(returnValue(testCase.soc));
+        ock::mf::MemEntityDefault entity(TEST_DEVICE_ID_DATA_OP);
+        entity.options_.bmType = HYBM_TYPE_HOST_INITIATE;
+        entity.options_.bmDataOpType = testCase.protocol;
+        entity.dramSegment_ = std::make_shared<ock::mf::HybmConnBasedSegment>(ock::mf::MemSegmentOptions{}, 0);
+        std::static_pointer_cast<ock::mf::HybmConnBasedSegment>(entity.dramSegment_)->clusterRole_ =
+            HYBM_CLUSTER_ROLE_PROXY;
+        ASSERT_EQ(entity.InitTagManager(), BM_OK);
+        ASSERT_EQ(entity.InitDataOperator(), BM_OK);
+        auto capture = std::make_shared<FakeDataOperator>();
+        entity.dataOperator_ = capture;
+        entity.initialized_ = true;
+        MOCKER_CPP(&ock::mf::MemEntityDefault::SetThreadAclDevice, int32_t(*)(ock::mf::MemEntityDefault *))
+            .stubs()
+            .will(returnValue(static_cast<int32_t>(BM_OK)));
+        void *sources[] = {reinterpret_cast<void *>(0x1)};
+        void *destinations[] = {reinterpret_cast<void *>(0x2)};
+        uint64_t sizes[] = {TEST_DATA_SIZE};
+        hybm_batch_copy_params params{sources, destinations, sizes, 1U};
+        ASSERT_EQ(entity.BatchCopyData(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, nullptr, 0), BM_OK);
+        ASSERT_TRUE(capture->batchDataCopyCalled);
+        EXPECT_EQ(capture->lastBatchCopyOptions.localShmSegment,
+                  testCase.optimized ? entity.dramSegment_.get() : nullptr);
+        EXPECT_EQ(capture->lastBatchCopyOptions.registeredHostShm, testCase.optimized);
+        GlobalMockObject::verify();
+    }
+}
+
 // ==================== CanReachDataOperators tests ====================
 
 TEST_F(HybmEntityDefaultTest, CanReachDataOperators_WithSdmaNoSegment)

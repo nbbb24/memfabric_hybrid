@@ -1316,6 +1316,8 @@ int32_t MemEntityDefault::BatchCopyData(hybm_batch_copy_params &params, hybm_dat
     remoteOptions.stream = stream;
     remoteOptions.flags = flags;
     auto connSegment = std::dynamic_pointer_cast<HybmConnBasedSegment>(dramSegment_);
+    localOptions.registeredHostShm = localShmUrmaEnabled_ && connSegment != nullptr && connSegment->IsHostProxy();
+    localOptions.localShmSegment = localShmUrmaEnabled_ ? connSegment.get() : nullptr;
     const bool hostCombo = connSegment != nullptr && connSegment->IsHostCombo();
     // 将所有地址按 srcRank - dstRank 分组，并按本地/远端 provider 拆成两组。
     TP_TRACE_BEGIN(TP_HYBM_BATCH_BUILD_GROUP_MAP);
@@ -1902,6 +1904,9 @@ Result MemEntityDefault::InitDataOperator()
             "Disabling configured SDMA because the DRAM segment is not reachable via SDMA, rankId=" << options_.rankId);
         dataOptions.bmDataOpType = static_cast<hybm_data_op_type>(dataOptions.bmDataOpType & ~HYBM_DOP_TYPE_SDMA);
     }
+    constexpr auto shmUrmaMask = HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_URMA;
+    localShmUrmaEnabled_ = (dataOptions.bmDataOpType & shmUrmaMask) == shmUrmaMask &&
+                           VendorApi::Api()->GetSocName() == AscendSocType::ASCEND_950;
     dataOperator_ = std::make_shared<HostComposeDataOp>(dataOptions, transportManager_, tagManager_);
     auto ret = dataOperator_->Initialize();
     if (ret != BM_OK) {

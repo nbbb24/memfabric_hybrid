@@ -13,6 +13,7 @@
 #include "hybm_data_op_host_shm.h"
 
 #include "hybm_ptracer.h"
+#include "hybm_stream_manager.h"
 #include "vendor/vendor_api.h"
 
 namespace ock {
@@ -153,8 +154,11 @@ Result HostDataOpHostShm::BatchDataCopyLocalBatch(void **destAddrs, void **srcAd
 }
 
 Result HostDataOpHostShm::BatchCopyDeviceToHost(void **destAddrs, void **srcAddrs, const uint64_t *counts,
-                                                uint32_t batchSize) noexcept
+                                                uint32_t batchSize, const ExtOptions &options) noexcept
 {
+    if (options.registeredHostShm) {
+        return BatchCopyRegisteredAsync(destAddrs, srcAddrs, counts, batchSize, ACL_MEMCPY_DEVICE_TO_HOST, options);
+    }
     if (BatchDataCopyLocalBatch(destAddrs, srcAddrs, counts, batchSize, ACL_MEMCPY_DEVICE_TO_HOST) == BM_OK) {
         return BM_OK;
     }
@@ -171,8 +175,11 @@ Result HostDataOpHostShm::BatchCopyDeviceToHost(void **destAddrs, void **srcAddr
 }
 
 Result HostDataOpHostShm::BatchCopyHostToDevice(void **destAddrs, void **srcAddrs, const uint64_t *counts,
-                                                uint32_t batchSize) noexcept
+                                                uint32_t batchSize, const ExtOptions &options) noexcept
 {
+    if (options.registeredHostShm) {
+        return BatchCopyRegisteredAsync(destAddrs, srcAddrs, counts, batchSize, ACL_MEMCPY_HOST_TO_DEVICE, options);
+    }
     if (BatchDataCopyLocalBatch(destAddrs, srcAddrs, counts, batchSize, ACL_MEMCPY_HOST_TO_DEVICE) == BM_OK) {
         return BM_OK;
     }
@@ -188,11 +195,36 @@ Result HostDataOpHostShm::BatchCopyHostToDevice(void **destAddrs, void **srcAddr
     return BM_OK;
 }
 
+Result HostDataOpHostShm::BatchCopyRegisteredAsync(void **destAddrs, void **srcAddrs, const uint64_t *counts,
+                                                   uint32_t batchSize, int32_t direction,
+                                                   const ExtOptions &options) noexcept
+{
+    auto *stream = options.stream;
+    if (stream == nullptr) {
+        stream = HybmStreamManager::GetThreadAclStream();
+    }
+    Result submitRet = BM_OK;
+    for (uint32_t i = 0; i < batchSize; ++i) {
+        const auto size = counts[i];
+        submitRet = VendorApi::Api()->MemcpyAsync(destAddrs[i], size, srcAddrs[i], size, direction, stream);
+        if (submitRet != BM_OK) {
+            BM_LOG_ERROR("SHM MemcpyAsync failed, ret:" << submitRet << " i:" << i << " direction:" << direction
+                                                        << " stream:" << stream << " src:" << srcAddrs[i]
+                                                        << " dst:" << destAddrs[i] << " size:" << size);
+            break;
+        }
+    }
+    const auto syncRet = VendorApi::Api()->SynchronizeStream(stream);
+    if (syncRet != BM_OK) {
+        BM_LOG_ERROR("SHM synchronize failed, ret:" << syncRet << " stream:" << stream << " direction:" << direction);
+    }
+    return submitRet != BM_OK ? submitRet : syncRet;
+}
+
 Result HostDataOpHostShm::BatchDataCopy(hybm_batch_copy_params &params, hybm_data_copy_direction direction,
                                         const ExtOptions &options) noexcept
 {
     BM_ASSERT_LOG_AND_RETURN(inited_, "inited_ = " << inited_, BM_NOT_INITIALIZED);
-    (void)options;
     if (!IsSupportedDirection(direction)) {
         BM_LOG_ERROR("batch data copy invalid direction for host shm: " << direction);
         return BM_INVALID_PARAM;
@@ -220,10 +252,12 @@ Result HostDataOpHostShm::BatchDataCopy(hybm_batch_copy_params &params, hybm_dat
             ret = BatchCopyHostToHost(params.destinations, params.sources, params.dataSizes, params.batchSize);
             break;
         case HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST:
-            ret = BatchCopyDeviceToHost(params.destinations, params.sources, params.dataSizes, params.batchSize);
+            ret =
+                BatchCopyDeviceToHost(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
             break;
         case HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE:
-            ret = BatchCopyHostToDevice(params.destinations, params.sources, params.dataSizes, params.batchSize);
+            ret =
+                BatchCopyHostToDevice(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
             break;
         default:
             BM_LOG_ERROR("batch data copy invalid direction for host shm: " << direction);

@@ -21,6 +21,7 @@
 #include "mf_env_util.h"
 #include "hybm_compose_data_op.h"
 #include "hybm_mem_segment.h"
+#include "hybm_conn_based_segment.h"
 #include "compose_transport_manager.h"
 
 namespace ock {
@@ -233,6 +234,8 @@ Result HostComposeDataOp::BatchDataCopy(hybm_batch_copy_params &params, hybm_dat
     ExtOptions otherOptions{options.srcRankId, options.destRankId, options.stream, options.flags, {}};
     urmaOptions.hostShmPolicy = options.hostShmPolicy;
     otherOptions.hostShmPolicy = options.hostShmPolicy;
+    otherOptions.registeredHostShm = options.registeredHostShm;
+    otherOptions.localShmSegment = options.localShmSegment;
     try {
         for (const auto &[p2pInfo, indices] : options.groupMap) {
             ExtOptions copyOptions{p2pInfo.first, p2pInfo.second, options.stream, options.flags, {}};
@@ -274,6 +277,7 @@ Result HostComposeDataOp::BatchDataCopyByGroup(hybm_batch_copy_params &params, h
         copyOptions.stream = options.stream;
         copyOptions.flags = options.flags;
         copyOptions.hostShmPolicy = options.hostShmPolicy;
+        copyOptions.registeredHostShm = options.registeredHostShm;
         auto availableOps = GetPrioritedDataOperators(copyOptions);
         if (availableOps.empty()) {
             BM_LOG_ERROR("batch data copy from rank " << p2pInfo.first << " to rank " << p2pInfo.second
@@ -294,6 +298,15 @@ Result HostComposeDataOp::BatchDataCopyByGroup(hybm_batch_copy_params &params, h
         hybm_batch_copy_params copyParams{sources.data(), destinations.data(), dataSizes.data(), groupSize};
         Result ret = BM_ERROR;
         for (auto &ops : availableOps) {
+            if (options.localShmSegment != nullptr && ops.first == HYBM_DOP_TYPE_HOST_SHM &&
+                copyOptions.hostShmPolicy == HostShmPolicy::PREFER) {
+                const auto copied =
+                    options.localShmSegment->TryLocalUrmaBatch(copyParams, direction, copyOptions.stream);
+                if (copied.has_value()) {
+                    ret = *copied;
+                    break;
+                }
+            }
             ret = ops.second->BatchDataCopy(copyParams, direction, copyOptions);
             if (ret == BM_OK) {
                 break;

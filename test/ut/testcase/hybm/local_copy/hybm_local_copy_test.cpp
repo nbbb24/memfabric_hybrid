@@ -147,6 +147,44 @@ TEST_F(LocalCopyEngineTest, WaitsBeforeReusingMetadataAcrossStreams)
     EXPECT_EQ(engine_->Synchronize(secondStream), BM_OK);
 }
 
+TEST_F(LocalCopyEngineTest, SynchronousBatchReleasesCompletedStream)
+{
+    engine_->hostBase_ = reinterpret_cast<uint64_t>(region_.data);
+    engine_->exportBase_ = engine_->hostBase_;
+    engine_->hostSize_ = sizeof(region_.data);
+    HybmLocalCopyWrapper wrapper;
+    wrapper.engine_ = std::move(engine_);
+    std::vector<void *> dsts(kEngineBatchSize, region_.data);
+    std::vector<const void *> srcs(kEngineBatchSize, region_.data);
+    std::vector<uint64_t> sizes(kEngineBatchSize, kSmallCopySize);
+    MOCKER_CPP(&AscendApiImpl::SynchronizeStream, ock::mf::Result(*)(AscendApiImpl *, void *))
+        .expects(exactly(2U))
+        .will(invoke(+[](AscendApiImpl *, void *) {
+            g_metadataPending = false;
+            return BM_OK;
+        }));
+    for (void *stream : {static_cast<void *>(region_.data), static_cast<void *>(region_.data + kAddressOffset)}) {
+        EXPECT_EQ(wrapper.BatchCopy(dsts.data(), srcs.data(), sizes.data(), kEngineBatchSize, HYBM_COPY_HOST_TO_DEVICE,
+                                    stream),
+                  BM_OK);
+    }
+}
+
+TEST_F(LocalCopyEngineTest, SynchronizingEarlierStreamPreservesOtherPendingBatch)
+{
+    void *previous = region_.data;
+    void *active = region_.data + kAddressOffset;
+    engine_->pending_ = true;
+    engine_->pendingStream_ = active;
+    MOCKER_CPP(&AscendApiImpl::SynchronizeStream, ock::mf::Result(*)(AscendApiImpl *, void *))
+        .expects(once())
+        .with(any(), eq(previous))
+        .will(returnValue(BM_OK));
+    EXPECT_EQ(engine_->Synchronize(previous), BM_OK);
+    EXPECT_TRUE(engine_->pending_);
+    EXPECT_EQ(engine_->pendingStream_, active);
+}
+
 TEST_F(LocalCopyEngineTest, FailedWaitPreservesPendingMetadata)
 {
     void *dsts[] = {region_.data};
@@ -176,8 +214,8 @@ TEST(EngineTest, OversizedLengthUsesAclWithoutTruncation)
     std::vector<void *> dsts(kEngineBatchSize, region.data);
     std::vector<const void *> srcs(kEngineBatchSize, region.data);
     std::vector<uint64_t> sizes(kEngineBatchSize, kSmallCopySize);
-    EXPECT_FALSE(engine->CanUseLocalCopyEngine(HYBM_COPY_DEVICE_TO_HOST, dsts.data(), srcs.data(), sizes.data(),
-                                               kEngineBatchSize - 1U));
+    EXPECT_FALSE(engine->CanUseLocalCopyEngine(HYBM_COPY_DEVICE_TO_HOST, dsts.data(), srcs.data(), sizes.data(), 63U));
+    ASSERT_TRUE(engine->CanUseLocalCopyEngine(HYBM_COPY_DEVICE_TO_HOST, dsts.data(), srcs.data(), sizes.data(), 64U));
     ASSERT_TRUE(engine->CanUseLocalCopyEngine(HYBM_COPY_DEVICE_TO_HOST, dsts.data(), srcs.data(), sizes.data(),
                                               kEngineBatchSize));
     sizes.back() = kOversizedCopySize;

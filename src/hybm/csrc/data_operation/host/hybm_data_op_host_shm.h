@@ -54,10 +54,12 @@ private:
     Result BatchCopyHostToHost(void **destAddrs, void **srcAddrs, const uint64_t *counts, uint32_t batchSize) noexcept;
     Result BatchDataCopyLocalBatch(void **destAddrs, void **srcAddrs, const uint64_t *counts, uint32_t batchSize,
                                    int32_t direction) noexcept;
-    Result BatchCopyDeviceToHost(void **destAddrs, void **srcAddrs, const uint64_t *counts,
-                                 uint32_t batchSize) noexcept;
-    Result BatchCopyHostToDevice(void **destAddrs, void **srcAddrs, const uint64_t *counts,
-                                 uint32_t batchSize) noexcept;
+    Result BatchCopyDeviceToHost(void **destAddrs, void **srcAddrs, const uint64_t *counts, uint32_t batchSize,
+                                 const ExtOptions &options) noexcept;
+    Result BatchCopyHostToDevice(void **destAddrs, void **srcAddrs, const uint64_t *counts, uint32_t batchSize,
+                                 const ExtOptions &options) noexcept;
+    Result BatchCopyRegisteredAsync(void **destAddrs, void **srcAddrs, const uint64_t *counts, uint32_t batchSize,
+                                    int32_t direction, const ExtOptions &options) noexcept;
     bool IsSupportedDirection(hybm_data_copy_direction direction) const noexcept;
 
 private:

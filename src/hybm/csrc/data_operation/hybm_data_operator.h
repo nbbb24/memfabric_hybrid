@@ -38,6 +38,8 @@ struct PairEqual {
 
 enum class HostShmPolicy { DEFAULT, PREFER, EXCLUDE };
 
+class HybmConnBasedSegment;
+
 struct ExtOptions {
     uint32_t srcRankId;
     uint32_t destRankId;
@@ -45,6 +47,8 @@ struct ExtOptions {
     uint32_t flags;
     std::unordered_map<std::pair<uint32_t, uint32_t>, std::vector<uint32_t>, PairHash, PairEqual> groupMap;
     HostShmPolicy hostShmPolicy{HostShmPolicy::DEFAULT};
+    HybmConnBasedSegment *localShmSegment{nullptr}; // Borrowed for synchronous batch dispatch.
+    bool registeredHostShm{false};
 };
 
 class DataOperator {

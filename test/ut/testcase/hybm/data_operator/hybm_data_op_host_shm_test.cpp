@@ -17,6 +17,7 @@
 #include <vector>
 
 #include "hybm_data_op_host_shm.h"
+#include "hybm_stream_manager.h"
 #include "vendor/vendor_api.h"
 
 #define MOCKER_CPP(api, TT) MOCKCPP_NS::mockAPI(#api, reinterpret_cast<TT>(api))
@@ -39,6 +40,10 @@ struct MemcpyStubState {
 };
 
 MemcpyStubState g_memCpyState;
+std::vector<void *> g_asyncStreams;
+std::vector<uint32_t> g_syncAfterCopies;
+ock::mf::Result g_syncResult = BM_OK;
+void *g_copyStream = reinterpret_cast<void *>(0x1234);
 
 ock::mf::Result MemcpyInvokeStub(ock::mf::AscendApiImpl *, void *dst, size_t destMax, const void *src, size_t count,
                                  uint32_t kind)
@@ -57,14 +62,24 @@ ock::mf::Result MemcpyInvokeStub(ock::mf::AscendApiImpl *, void *dst, size_t des
 
 void ResetMemcpyState()
 {
-    g_memCpyState.callCount = 0U;
-    g_memCpyState.kinds.clear();
-    g_memCpyState.dsts.clear();
-    g_memCpyState.srcs.clear();
-    g_memCpyState.destMaxes.clear();
-    g_memCpyState.counts.clear();
-    g_memCpyState.failOnCall = 0U;
-    g_memCpyState.failResult = BM_ERROR;
+    g_memCpyState = {};
+    g_asyncStreams.clear();
+    g_syncAfterCopies.clear();
+    g_syncResult = BM_OK;
+}
+
+ock::mf::Result MemcpyAsyncInvokeStub(AscendApiImpl *api, void *dst, size_t destMax, const void *src, size_t count,
+                                      uint32_t kind, void *stream)
+{
+    g_asyncStreams.push_back(stream);
+    return MemcpyInvokeStub(api, dst, destMax, src, count, kind);
+}
+
+ock::mf::Result SynchronizeInvokeStub(AscendApiImpl *, void *stream)
+{
+    EXPECT_EQ(stream, g_asyncStreams.back());
+    g_syncAfterCopies.push_back(g_memCpyState.callCount);
+    return g_syncResult;
 }
 } // namespace
 
@@ -80,6 +95,14 @@ protected:
             .stubs()
             .will(invoke(MemcpyInvokeStub));
         dataOp_ = std::make_shared<HostDataOpHostShm>(0U);
+        MOCKER_CPP(&AscendApiImpl::MemcpyAsync,
+                   ock::mf::Result(*)(AscendApiImpl *, void *, size_t, const void *, size_t, uint32_t, void *))
+            .stubs()
+            .will(invoke(MemcpyAsyncInvokeStub));
+        MOCKER_CPP(&AscendApiImpl::SynchronizeStream, ock::mf::Result(*)(AscendApiImpl *, void *))
+            .stubs()
+            .will(invoke(SynchronizeInvokeStub));
+        MOCKER(HybmStreamManager::GetThreadAclStream).stubs().will(returnValue(g_copyStream));
     }
 
     void TearDown() override
@@ -87,6 +110,18 @@ protected:
         GlobalMockObject::verify();
         GlobalMockObject::reset();
         ResetMemcpyState();
+    }
+
+    ock::mf::Result RunRegisteredBatch(hybm_data_copy_direction direction, void *stream, uint32_t count = 2)
+    {
+        uint8_t src[3]{}, dst[3]{};
+        void *sources[]{src, src + 1, src + 2}, *destinations[]{dst, dst + 1, dst + 2};
+        uint64_t sizes[]{1, 1, 1};
+        hybm_batch_copy_params params{sources, destinations, sizes, count};
+        ExtOptions options{};
+        options.registeredHostShm = true;
+        options.stream = stream;
+        return dataOp_->BatchDataCopy(params, direction, options);
     }
 
     std::shared_ptr<HostDataOpHostShm> dataOp_;
@@ -280,4 +315,45 @@ TEST_F(HybmDataOpHostShmTest, BatchDataCopy_StopsEarlyWhenCopyFails)
     EXPECT_EQ(g_memCpyState.srcs[1], static_cast<const void *>(sources[1]));
     EXPECT_EQ(g_memCpyState.destMaxes[1], dataSizes[1]);
     EXPECT_EQ(g_memCpyState.counts[1], dataSizes[1]);
+}
+
+TEST_F(HybmDataOpHostShmTest, RegisteredDeviceBatchSkipsVendorBatchInBothDirections)
+{
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    using Batch = ock::mf::Result (*)(AscendApiImpl *, void **, size_t *, void **, size_t *, size_t, void *, size_t *,
+                                      size_t, size_t *);
+    MOCKER_CPP(&AscendApiImpl::MemcpyBatch, Batch).expects(never());
+    EXPECT_EQ(RunRegisteredBatch(HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, nullptr), BM_OK);
+    EXPECT_EQ(RunRegisteredBatch(HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE, nullptr), BM_OK);
+    EXPECT_EQ(g_memCpyState.kinds, (std::vector<uint32_t>{ACL_MEMCPY_DEVICE_TO_HOST, ACL_MEMCPY_DEVICE_TO_HOST,
+                                                          ACL_MEMCPY_HOST_TO_DEVICE, ACL_MEMCPY_HOST_TO_DEVICE}));
+    EXPECT_EQ(g_asyncStreams, (std::vector<void *>{g_copyStream, g_copyStream, g_copyStream, g_copyStream}));
+    EXPECT_EQ(g_syncAfterCopies, (std::vector<uint32_t>{2, 4}));
+}
+
+TEST_F(HybmDataOpHostShmTest, RegisteredAsyncSubmissionFailureDrainsStreamAndReturnsOriginalError)
+{
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    uint8_t streamToken{};
+    for (auto direction : {HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE}) {
+        ResetMemcpyState();
+        g_memCpyState.failOnCall = 2;
+        g_memCpyState.failResult = BM_DL_FUNCTION_FAILED;
+        g_syncResult = BM_ERROR;
+        EXPECT_EQ(RunRegisteredBatch(direction, &streamToken, 3), BM_DL_FUNCTION_FAILED);
+        EXPECT_EQ(g_asyncStreams, (std::vector<void *>{&streamToken, &streamToken}));
+        EXPECT_EQ(g_syncAfterCopies, (std::vector<uint32_t>{2}));
+    }
+}
+
+TEST_F(HybmDataOpHostShmTest, RegisteredAsyncSyncFailureIsReturnedWithoutRetry)
+{
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    for (auto direction : {HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE}) {
+        ResetMemcpyState();
+        g_syncResult = BM_ERROR;
+        EXPECT_EQ(RunRegisteredBatch(direction, g_copyStream), BM_ERROR);
+        EXPECT_EQ(g_asyncStreams.size(), 2U);
+        EXPECT_EQ(g_syncAfterCopies, (std::vector<uint32_t>{2}));
+    }
 }

@@ -36,6 +36,10 @@ public:
                      void *stream);
     Result BatchCopyAsync(void **dsts, const void **srcs, const uint64_t *sizes, uint32_t count, uint32_t direction,
                           void *stream) const;
+    bool HasUrmaEngine() const
+    {
+        return engine_ != nullptr;
+    }
     static Result Synchronize(void *stream);
 
 private:

@@ -193,7 +193,8 @@ Result HybmLocalCopyWrapper::BatchCopy(void **dsts, const void **srcs, const uin
                          << " stream: " << stream << " ret: " << ret);
         }
         TP_TRACE_BEGIN(TP_HYBM_LCOPY_ENGINE_SYNC);
-        const auto syncRet = Synchronize(stream);
+        // 通过引擎同步并清理待完成状态，避免后续批次再次等待可能已销毁的旧流。
+        const auto syncRet = engine_->Synchronize(stream);
         if (syncRet != BM_OK) {
             BM_LOG_ERROR("local copy engine batch synchronize failed, deviceId: "
                          << config_.deviceId << " count: " << count << " direction: " << direction

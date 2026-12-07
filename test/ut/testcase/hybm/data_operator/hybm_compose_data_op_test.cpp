@@ -15,6 +15,7 @@
 #include <functional>
 
 #include "hybm_logger.h"
+#include "hybm_conn_based_segment.h"
 #include "hybm_data_op_factory.h"
 #include "device_rdma_transport_manager.h"
 #include "device_urma_transport_manager.h"
@@ -1128,6 +1129,42 @@ TEST_F(HybmComposeDataOpTest, data_copy_no_operator_available)
     extOptions.destRankId = 1;
     auto ret = dataOp.DataCopy(params, HYBM_LOCAL_HOST_TO_GLOBAL_HOST, extOptions);
     ASSERT_NE(BM_OK, ret);
+}
+
+TEST_F(HybmComposeDataOpTest, local_shm_batch_uses_only_the_current_calls_segment)
+{
+    using namespace ock::mf;
+    hybm_options options{};
+    options.bmType = HYBM_TYPE_HOST_INITIATE;
+    options.bmDataOpType = HYBM_DOP_TYPE_HOST_SHM;
+    auto tag = std::make_shared<HybmEntityTagInfo>();
+    tag->TagInfoInit(options);
+    MOCKER(DataOperatorFactory::CreateHostShmDataOperator).stubs().will(invoke(CreateHostShmDataOperator));
+    HostComposeDataOp dataOp(options, nullptr, tag);
+    ASSERT_EQ(dataOp.Initialize(), BM_OK);
+
+    HybmConnBasedSegment segment(MemSegmentOptions{}, 0);
+    constexpr uint32_t count = HYBM_LCOPY_MIN_BATCH;
+    std::vector<void *> sources(count), destinations(count);
+    std::vector<uint64_t> sizes(count, 1U);
+    hybm_batch_copy_params params{sources.data(), destinations.data(), sizes.data(), count};
+    ExtOptions batch{};
+    batch.hostShmPolicy = HostShmPolicy::PREFER;
+    batch.localShmSegment = &segment;
+    for (uint32_t i = 0; i < count; ++i) {
+        batch.groupMap[{0, 0}].push_back(i);
+    }
+    using TryBatch = std::optional<ock::mf::Result> (*)(HybmConnBasedSegment *, hybm_batch_copy_params &,
+                                                        hybm_data_copy_direction, void *);
+    MOCKCPP_NS::mockAPI("TryLocalUrmaBatch", reinterpret_cast<TryBatch>(&HybmConnBasedSegment::TryLocalUrmaBatch))
+        .expects(once())
+        .will(returnValue(std::optional<ock::mf::Result>{BM_ERROR}));
+    EXPECT_EQ(dataOp.BatchDataCopy(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, batch), BM_ERROR);
+    EXPECT_EQ(hostShmDataOpMock->batchDataCopyCount, 0U);
+
+    batch.localShmSegment = nullptr;
+    EXPECT_EQ(dataOp.BatchDataCopy(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, batch), BM_OK);
+    EXPECT_EQ(hostShmDataOpMock->batchDataCopyCount, 1U);
 }
 
 TEST_F(HybmComposeDataOpTest, batch_data_copy_no_operator_available)

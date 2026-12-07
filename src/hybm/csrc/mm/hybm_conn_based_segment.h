@@ -17,6 +17,7 @@
 #include <map>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <shared_mutex>
 #include <set>
 #include <string>
@@ -24,6 +25,7 @@
 #include <unordered_map>
 #include <vector>
 #include "hybm_mem_segment.h"
+#include "hybm_local_copy_wrapper.h"
 #include "hybm_mem_common.h"
 
 namespace ock {
@@ -157,6 +159,8 @@ public:
         std::shared_lock<std::shared_mutex> lock(mutex_);
         return localProviderRank_;
     }
+    std::optional<Result> TryLocalUrmaBatch(hybm_batch_copy_params &params, hybm_data_copy_direction direction,
+                                            void *stream) noexcept;
     AddressScope GetAddressScope(uint64_t gva) const noexcept;
     void ClassifyGvaBatch(const uint64_t *gvas, size_t count, uint32_t *ranks, AddressScope *scopes) const noexcept;
     std::unordered_map<uint32_t, HostExportInfo> GetImportedProviders() const
@@ -198,6 +202,9 @@ private:
     int localShmFd_{-1};
     uint8_t *localShmBase_{nullptr}; // 映射基址：provider 是自己的池，proxy 是映射进来的同机池
     uint64_t localShmSize_{0UL}; // 映射长度：实际 mmap 的长度（共享内存文件长度），与切片长度无关
+    std::mutex localCopyInitMutex_;
+    bool localShmHalRegistered_{false};
+    std::optional<HybmLocalCopyWrapper> localCopy_;
     bool useHugetlbfs_{false};
     dev_t providerShmDev_{0}; // 已映射文件的设备号，用于检测 provider 重启（同名新文件 inode 不同）
     ino_t providerShmIno_{0}; // 已映射文件的 inode 号，用途同上

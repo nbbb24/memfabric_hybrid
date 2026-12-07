@@ -364,10 +364,9 @@ Result HybmLocalCopyUrmaEngine::WaitPendingCopy()
 Result HybmLocalCopyUrmaEngine::Synchronize(void *stream)
 {
     std::lock_guard<std::mutex> lock(mutex_);
-    const bool sameStream = pending_ && pendingStream_ == stream;
-    const auto ret = WaitPendingCopy();
-    if (ret != BM_OK || sameStream) {
-        return ret;
+    // 仅等待并清理当前流的待完成批次，其他流的批次保留状态，避免无关等待。
+    if (pending_ && pendingStream_ == stream) {
+        return WaitPendingCopy();
     }
     const auto streamRet = VendorApi::Api()->SynchronizeStream(stream);
     if (streamRet != BM_OK) {

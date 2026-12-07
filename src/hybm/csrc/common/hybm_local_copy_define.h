@@ -29,7 +29,7 @@ typedef enum {
     HYBM_COPY_DEVICE_TO_DEVICE = 3,
 } hybm_lcopy_direction_t;
 
-constexpr uint32_t HYBM_LCOPY_MIN_BATCH = 128U;
+constexpr uint32_t HYBM_LCOPY_MIN_BATCH = 64U;
 #define HYBM_LCOPY_MAX_BATCH 65536U
 
 typedef struct {

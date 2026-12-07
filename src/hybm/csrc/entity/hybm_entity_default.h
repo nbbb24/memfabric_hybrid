@@ -150,6 +150,7 @@ private:
     std::shared_ptr<MemSegment> hbmSegment_{nullptr};
     std::shared_ptr<MemSegment> dramSegment_{nullptr};
     std::shared_ptr<DataOperator> dataOperator_;
+    bool localShmUrmaEnabled_{false};
     bool transportPrepared_{false};
     std::mutex transportMutex_;
     std::mutex importMutex_;

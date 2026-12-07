@@ -42,6 +42,8 @@
 #include "vendor/ascend/dl_hal_api.h"
 #include "mf_scope_guard.h"
 
+#define MOCKER_CPP(api, TT) MOCKCPP_NS::mockAPI(#api, reinterpret_cast<TT>(api))
+
 using namespace ock::mf;
 
 class HybmConnBasedSegmentTest : public testing::Test {
@@ -905,6 +907,8 @@ TEST_F(HybmConnBasedSegmentTest, ReplacedInodeRemapsNewPoolDespitePreopenedOldDe
     info.identity = segment.selfIdentity_;
     info.memSegType = HYBM_DRAM_PROVIDER;
     std::vector<ImportEntryKind> kinds(1);
+    MOCKER(&DlHalApi::HalHostRegister).expects(never());
+    MOCKER(&DlHalApi::HalHostUnregisterEx).expects(never());
     HybmConnBasedSegment::ProviderShmFile first;
     ASSERT_EQ(segment.PreOpenLocalProviderShm({info}, first), BM_OK);
     ASSERT_EQ(segment.ImportHostProvider(0, info, kinds, first), BM_OK);
@@ -939,6 +943,59 @@ TEST_F(HybmConnBasedSegmentTest, ReplacedInodeRemapsNewPoolDespitePreopenedOldDe
     EXPECT_EQ(segment.TeardownLocalProviderShm(), BM_OK);
     EXPECT_FALSE(segment.LocalProviderMapped());
     EXPECT_EQ(segment.importedShmFd_, -1);
+}
+
+TEST_F(HybmConnBasedSegmentTest, LocalProviderRegistrationIsLimitedToA5Urma)
+{
+    constexpr auto shmRdma = static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_RDMA);
+    constexpr auto shmUrma = static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_URMA);
+    struct TestCase {
+        AscendSocType soc;
+        hybm_data_op_type protocol;
+        bool registered;
+    };
+    const TestCase cases[] = {{ASCEND_910B, shmRdma, false}, {ASCEND_910C, shmRdma, false},
+                              {ASCEND_910B, shmUrma, false}, {ASCEND_910C, shmUrma, false},
+                              {ASCEND_950, shmRdma, false},  {ASCEND_950, shmUrma, true}};
+    ScopeGuard<AscendSocType> restoreSoc(MemSegment::socType_, [](AscendSocType soc) { MemSegment::socType_ = soc; });
+    for (const auto &testCase : cases) {
+        GlobalMockObject::reset();
+        MemSegment::socType_ = testCase.soc;
+        char path[] = "/tmp/mf-provider-registration-XXXXXX";
+        const int fd = mkstemp(path);
+        ASSERT_GE(fd, 0);
+        auto guard = make_scope_guard(fd, [path = std::string(path)](int file) {
+            close(file);
+            unlink(path.c_str());
+        });
+        const auto size = static_cast<uint64_t>(sysconf(_SC_PAGESIZE));
+        ASSERT_EQ(ftruncate(fd, size), 0);
+        UseTemporaryProviderPoolPath(path);
+        auto options = MakeOptions();
+        options.size = 0UL;
+        options.dataOpType = testCase.protocol;
+        options.identity = MakeIdentity("192.168.1.10", "192.168.1.1");
+        HybmConnBasedSegment segment(options, 0);
+        void *base = nullptr;
+        ASSERT_EQ(segment.ReserveMemorySpace(&base), BM_OK);
+        HostExportInfo info{};
+        info.gva = reinterpret_cast<uint64_t>(base);
+        info.size = size;
+        info.identity = options.identity;
+        info.memSegType = HYBM_DRAM_PROVIDER;
+        const auto calls = testCase.registered ? 1U : 0U;
+        MOCKER(&DlHalApi::HalHostRegister).expects(exactly(calls)).will(returnValue(0));
+        MOCKER(&DlHalApi::HalHostUnregisterEx).expects(exactly(calls)).will(returnValue(0));
+        HybmConnBasedSegment::ProviderShmFile file;
+        ASSERT_EQ(segment.PreOpenLocalProviderShm({info}, file), BM_OK);
+        std::vector<ImportEntryKind> kinds(1U);
+        ASSERT_EQ(segment.ImportHostProvider(0U, info, kinds, file), BM_OK);
+        EXPECT_EQ(segment.localShmHalRegistered_, testCase.registered);
+        EXPECT_TRUE(segment.LocalProviderMapped());
+        EXPECT_EQ(segment.TeardownLocalProviderShm(), BM_OK);
+        EXPECT_FALSE(segment.localShmHalRegistered_);
+        GlobalMockObject::verify();
+    }
 }
 
 TEST_F(HybmConnBasedSegmentTest, ProviderPoolFilesDistinguishNotReadyLiveAndStalePools)
@@ -1114,4 +1171,96 @@ TEST_F(HybmConnBasedSegmentTest, PreOpenProviderShmIsRemoteUnlessFullIdentityMat
     info.identity = MakeIdentity("192.168.1.11", "192.168.1.1");
     ASSERT_EQ(segment.PreOpenLocalProviderShm({info}, remoteLocal), BM_OK);
     EXPECT_EQ(remoteLocal.fd, -1);
+}
+
+TEST_F(HybmConnBasedSegmentTest, LocalUrmaBatchTranslatesImportedShmSlice)
+{
+    auto options = MakeOptions();
+    HybmConnBasedSegment segment(options, 0);
+    std::array<uint8_t, 4096> backing{};
+    segment.clusterRole_ = HYBM_CLUSTER_ROLE_PROXY;
+    segment.globalVirtualAddress_ = reinterpret_cast<uint8_t *>(0x100000000UL);
+    segment.localShmBase_ = backing.data();
+    segment.localShmSize_ = backing.size();
+    segment.localProviderRank_ = 0U;
+    HostExportInfo provider{};
+    provider.gva = reinterpret_cast<uint64_t>(segment.globalVirtualAddress_) + 256U;
+    provider.size = 512U;
+    segment.importedProviders_[0U] = provider;
+    segment.localCopy_.emplace();
+    ScopeGuard<HybmConnBasedSegment *> cleanup(&segment, [](HybmConnBasedSegment *value) {
+        value->localShmBase_ = nullptr;
+        value->globalVirtualAddress_ = nullptr;
+    });
+    MOCKER_CPP(&HybmLocalCopyWrapper::HasUrmaEngine, bool (*)(const HybmLocalCopyWrapper *))
+        .stubs()
+        .will(returnValue(true));
+    MOCKER_CPP(&HybmLocalCopyWrapper::BatchCopy, ock::mf::Result(*)(HybmLocalCopyWrapper *, void **, const void **,
+                                                                    const uint64_t *, uint32_t, uint32_t, void *))
+        .expects(exactly(2U))
+        .will(returnValue(BM_OK));
+    constexpr uint32_t count = HYBM_LCOPY_MIN_BATCH;
+    std::vector<uint64_t> sizes(count, 16U);
+    for (const auto direction : {HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE}) {
+        const bool read = direction == HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE;
+        auto *host = reinterpret_cast<void *>(provider.gva + 32U);
+        std::vector<void *> sources(count, read ? host : backing.data());
+        std::vector<void *> destinations(count, read ? backing.data() : host);
+        hybm_batch_copy_params params{sources.data(), destinations.data(), sizes.data(), count};
+        const auto ret = segment.TryLocalUrmaBatch(params, direction, backing.data());
+        ASSERT_TRUE(ret.has_value());
+        EXPECT_EQ(*ret, BM_OK);
+        EXPECT_EQ((read ? sources : destinations).front(), backing.data() + 288U);
+        EXPECT_EQ((read ? destinations : sources).front(), backing.data());
+    }
+}
+
+TEST_F(HybmConnBasedSegmentTest, LocalUrmaBatchKeepsUnsupportedShmBatchesUnchanged)
+{
+    auto options = MakeOptions();
+    HybmConnBasedSegment segment(options, 0);
+    std::array<uint8_t, 4096> backing{};
+    segment.clusterRole_ = HYBM_CLUSTER_ROLE_PROXY;
+    segment.globalVirtualAddress_ = reinterpret_cast<uint8_t *>(0x100000000UL);
+    segment.localShmBase_ = backing.data();
+    segment.localProviderRank_ = 0U;
+    HostExportInfo provider{};
+    provider.gva = reinterpret_cast<uint64_t>(segment.globalVirtualAddress_) + 256U;
+    provider.size = 512U;
+    segment.importedProviders_[0U] = provider;
+    segment.localCopy_.emplace();
+    ScopeGuard<HybmConnBasedSegment *> cleanup(&segment, [](HybmConnBasedSegment *value) {
+        value->localShmBase_ = nullptr;
+        value->globalVirtualAddress_ = nullptr;
+    });
+    constexpr uint32_t count = HYBM_LCOPY_MIN_BATCH;
+    auto *host = reinterpret_cast<void *>(provider.gva);
+    std::vector<void *> sources(count, backing.data());
+    std::vector<void *> destinations(count, host);
+    std::vector<uint64_t> sizes(count, 16U);
+    hybm_batch_copy_params params{sources.data(), destinations.data(), sizes.data(), count - 1U};
+    EXPECT_FALSE(segment.TryLocalUrmaBatch(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, backing.data()).has_value());
+    params.batchSize = count;
+    destinations.back() = reinterpret_cast<void *>(provider.gva + provider.size - 1U);
+    EXPECT_FALSE(segment.TryLocalUrmaBatch(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, backing.data()).has_value());
+    EXPECT_EQ(destinations.front(), host);
+    destinations.back() = host;
+    EXPECT_FALSE(segment.TryLocalUrmaBatch(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, backing.data()).has_value());
+    EXPECT_EQ(destinations.front(), host);
+    EXPECT_FALSE(segment.TryLocalUrmaBatch(params, HYBM_LOCAL_HOST_TO_GLOBAL_HOST, backing.data()).has_value());
+}
+
+TEST_F(HybmConnBasedSegmentTest, UnmappingLocalShmReleasesLocalUrmaRegistration)
+{
+    auto options = MakeOptions();
+    options.enable56BitsGva = true;
+    HybmConnBasedSegment segment(options, 0);
+    auto *mapping = mmap(nullptr, 4096U, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    ASSERT_NE(mapping, MAP_FAILED);
+    segment.localShmBase_ = static_cast<uint8_t *>(mapping);
+    segment.localShmSize_ = 4096U;
+    segment.localCopy_.emplace();
+    ASSERT_EQ(segment.UnmapLocalProviderRegionAsReserved(), BM_OK);
+    EXPECT_FALSE(segment.localCopy_.has_value());
+    EXPECT_EQ(segment.localShmBase_, nullptr);
 }
