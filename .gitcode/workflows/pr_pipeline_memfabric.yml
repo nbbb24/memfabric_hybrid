@@ -14,13 +14,6 @@ on:
   pull_request:
     types: [open, update, reopen]
     branches: [master, release/*]
-  pr_comment:
-    types: [ created ]
-    keyword: '^(?:\/)?compile*'
-  pull_request_comment:
-    types: [ created ]
-    branches: [ '*' ]
-    comments: [ '^(?:\/)?compile*' ]
 
 # ========== 全局环境变量 ==========
 env:
@@ -52,7 +45,7 @@ stages :
               fi
               git fetch --no-tags origin "+refs/heads/${BASE_BRANCH}:refs/remotes/origin/${BASE_BRANCH}"
 
-              CHANGED_FILES=$(git diff --name-only "refs/remotes/origin/${BASE_BRANCH}...HEAD")
+              CHANGED_FILES=$(git -c core.quotePath=false diff --name-only "refs/remotes/origin/${BASE_BRANCH}...HEAD")
               echo "Changed files:"
               echo "${CHANGED_FILES}"
 
@@ -227,6 +220,41 @@ stages :
               overwrite: true
               if-no-files-found: error
               retention-days: 1
+
+      # 2.2 构建纯CPU模式
+      Build_CPU:
+        name: Build_CPU
+        if: ${{ jobs.filter_check.outputs.docs_only != 'true' }}
+        runs-on: [ self-hosted, default, arm, cpu=32 ]
+        container:
+          image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_arm:memfabric_version_v5
+        env:
+          py_version: "cp312-cp312"
+        steps:
+          - name: Checkout Repository
+            uses: checkout
+            with:
+              submodules: false
+
+          - name: Init Submodules
+            run: |
+              git submodule init
+              git submodule update --recursive --depth 1
+
+          - name: Build
+            run: |
+              export PYTHON_HOME=/opt/python/${py_version}
+              export PATH=/opt/python/${py_version}/bin:/usr/bin:$PATH
+
+              pip3 config set global.index-url ${{ env.PIP_INDEX_URL }}
+              pip3 config set global.trusted-host ${{ env.PIP_TRUSTED_HOST }}
+              pip3 install --upgrade setuptools wheel
+              pip3 install pybind11==3.0.1
+              bash script/build_and_pack_run.sh \
+                --build_test ON \
+                --build_hcom ON \
+                --xpu_type NONE \
+                --build_etcd_backend ON
 
   # ---------- Stage 3: 集成测试与单元测试 ----------
   stage_3:

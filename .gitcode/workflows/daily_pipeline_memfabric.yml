@@ -2,7 +2,7 @@ name: daily_pipeline_memfabric
 
 on:
   schedule:
-    - cron: "00 22 * * *"
+    - cron: "54 21 * * *"
   workflow_dispatch:
     inputs:
       build_date:
