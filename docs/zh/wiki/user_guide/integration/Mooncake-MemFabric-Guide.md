@@ -75,6 +75,7 @@ cmake -S . -B build -G Ninja \
     -DUSE_TENT=ON \
     -DUSE_MEMFABRIC=ON \
     -DBUILD_SHARED_LIBS=ON \
+    -DWITH_CONDUCTOR=ON \
     -DBUILD_UNIT_TESTS=OFF \
     -DCMAKE_BUILD_TYPE=Release
 
@@ -327,6 +328,19 @@ export MF_PROTOCOL=device_rdma
 | `rpc_server_port` | `0` 表示随机端口 |
 | `transports.memfabric.enable` | 启用 MemFabric，其余传输应显式设为 `false` |
 | `policy[].transports` | 策略中只允许使用 `memfabric` |
+
+使用 `MF_PROTOCOL=host_rdma` 时，按下面的示例在上方配置的 `transports.memfabric` 中添加 `nic_url`。每个节点都应填写本机 RoCE 网卡的 IP 地址，并选择本机未使用的端口。
+
+```json
+{
+    "transports": {
+        "memfabric": {
+            "enable": true,
+            "nic_url": "tcp://192.0.2.10:18888"
+        }
+    }
+}
+```
 
 ### 3.3 运行时库路径与加载优先级
 
