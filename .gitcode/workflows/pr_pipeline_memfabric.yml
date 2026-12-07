@@ -259,7 +259,10 @@ stages :
               pip3 config set global.trusted-host ${{ env.PIP_TRUSTED_HOST }}
               pip3 install --upgrade setuptools wheel
               pip3 install pybind11==3.0.1
-              bash script/build_and_pack_run.sh --build_test ON
+              bash script/build_and_pack_run.sh \
+                --build_test ON \
+                --build_hcom ON \
+                --build_etcd_backend ON
 
               # 收集冒烟测试所需产物（ wheel 包）
               rm -rf ${WORKSPACE}/smoke_pkg

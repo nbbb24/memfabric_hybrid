@@ -123,6 +123,8 @@ bash script/build_and_pack_run.sh
 | `--build_hcom_rdma` | `ON` / `OFF` | `ON` | (仅当 `build_hcom=ON` 有效) 是否启用 RDMA 支持。<br>需根据操作系统先执行 `apt install libibverbs-dev`或`dnf/yum install rdma-core-devel`。 |
 | `--build_hcom_ub` | `ON` / `OFF` | `OFF` | (仅当 `build_hcom=ON` 有效) 是否启用 UB (URMA) 支持。<br>RDMA 和 UB 可同时开启。                                                     |
 | `--build_etcd_backend` | `ON` / `OFF` | `OFF` | 是否编译 etcd 后端 SO。<br>启用后支持 `etcd://` 配置存储 URL，用于 etcd HA 模式下的分布式选主和元数据存储。                                           |
+| `--build_python_whl_type` | `release` / `daily` / `bNNN` | `release` | Python wheel 版本类型；`bNNN` 为 `b` 加三位数字，例如 `b010`。 |
+| `--build_date` | `YYYYMMDD` | 当前日期 | 仅用于 `daily`，指定 wheel 版本日期；不会更改构建所用的代码版本。 |
 
 **设备端DEVICE_RDMA传输（基于HCOMM）**
 

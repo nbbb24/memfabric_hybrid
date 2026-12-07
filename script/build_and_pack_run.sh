@@ -25,6 +25,7 @@ BUILD_ETCD_BACKEND="OFF"
 BUILD_TOOL="cmake"
 BUILD_ZBAL="OFF"
 BUILD_PYTHON_WHL_TYPE="release"
+BUILD_DATE=""
 
 show_help() {
     echo "Usage: $0 [options]"
@@ -43,6 +44,7 @@ show_help() {
     echo "  --build_python_whl_type <release/daily/custom> Python whl build type, default: release"
     echo "                              custom: format like b010 (b + exactly 3 digits)"
     echo "                              (NPU + python builds only; needs torch/torch_npu preinstalled)"
+    echo "  --build_date <YYYYMMDD>     Override the daily wheel version date"
     echo "  --help                      Show this help message"
     echo ""
     echo "Example:"
@@ -104,6 +106,14 @@ while [[ "$#" -gt 0 ]]; do
             BUILD_PYTHON_WHL_TYPE="$2"
             shift 2
             ;;
+        --build_date)
+            if [[ $# -lt 2 || -z "$2" ]]; then
+                echo "--build_date requires a value in YYYYMMDD format"
+                exit 1
+            fi
+            BUILD_DATE="$2"
+            shift 2
+            ;;
         --help)
             show_help
             exit 0
@@ -137,10 +147,11 @@ echo "BUILD_ETCD_BACKEND: $BUILD_ETCD_BACKEND"
 echo "BUILD_TOOL: $BUILD_TOOL"
 echo "BUILD_ZBAL: $BUILD_ZBAL"
 echo "BUILD_PYTHON_WHL_TYPE: $BUILD_PYTHON_WHL_TYPE"
+echo "BUILD_DATE: ${BUILD_DATE:-current date}"
 
 cd ${ROOT_PATH}
 
-bash build.sh "${BUILD_MODE}" OFF "${BUILD_OPEN_ABI}" "${BUILD_PYTHON}" ON "${XPU_TYPE}" "${BUILD_TEST}" "${BUILD_HCOM}" "${BUILD_HCOM_WITH_RDMA}" "${BUILD_HCOM_WITH_UB}" "${BUILD_ETCD_BACKEND}" "${BUILD_TOOL}" "${BUILD_ZBAL}" "${LOWER_PYTHON_WHL_TYPE}"
+bash build.sh "${BUILD_MODE}" OFF "${BUILD_OPEN_ABI}" "${BUILD_PYTHON}" ON "${XPU_TYPE}" "${BUILD_TEST}" "${BUILD_HCOM}" "${BUILD_HCOM_WITH_RDMA}" "${BUILD_HCOM_WITH_UB}" "${BUILD_ETCD_BACKEND}" "${BUILD_TOOL}" "${BUILD_ZBAL}" "${LOWER_PYTHON_WHL_TYPE}" "${BUILD_DATE}"
 
 bash run_pkg_maker/make_run.sh "${BUILD_TEST}" "${XPU_TYPE}" "${BUILD_PYTHON}" "${BUILD_HCOM}" "${BUILD_ETCD_BACKEND}"
 

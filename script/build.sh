@@ -27,6 +27,20 @@ BUILD_ETCD_BACKEND=${11:-OFF}
 BUILD_TOOL=${12:-cmake}
 BUILD_ZBAL=${13:-OFF}
 BUILD_PYTHON_WHL_TYPE=${14:-release}
+BUILD_DATE=${15:-}
+
+if [ -n "${BUILD_DATE}" ]; then
+    if [ "${BUILD_PYTHON_WHL_TYPE}" != "daily" ]; then
+        echo "Error: --build_date can only be used with --build_python_whl_type daily" >&2
+        exit 1
+    fi
+    if [[ ! "${BUILD_DATE}" =~ ^[0-9]{8}$ ]] ||
+        [ "$(date -d "${BUILD_DATE}" +%Y%m%d 2>/dev/null || true)" != "${BUILD_DATE}" ]; then
+        echo "Error: invalid build date '${BUILD_DATE}', expected a valid date in YYYYMMDD format" >&2
+        exit 1
+    fi
+fi
+
 # 导出环境变量用于后续构建whl包
 export MF_BUILD_HCOM=${8:-OFF}
 export MF_BUILD_HCOM_WITH_RDMA=${9:-ON}
@@ -326,7 +340,7 @@ fi
 VERSION="$(tr -d '[:space:]' < "${PROJ_DIR}/VERSION")"
 
 if [ "${BUILD_PYTHON_WHL_TYPE}" == "daily" ]; then
-    BUILD_DATE=$(date +%Y%m%d)
+    BUILD_DATE="${BUILD_DATE:-$(date +%Y%m%d)}"
     export MEMFABRIC_VERSION="${VERSION}".dev"${BUILD_DATE}"
 elif [ "${BUILD_PYTHON_WHL_TYPE}" == "release" ]; then
     export MEMFABRIC_VERSION="${VERSION}"

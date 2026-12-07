@@ -4,6 +4,11 @@ on:
   schedule:
     - cron: "00 22 * * *"
   workflow_dispatch:
+    inputs:
+      build_date:
+        description: "补发版本日期，格式 YYYYMMDD"
+        required: true
+        type: string
 
 env:
   RELEASE_ALLOWED_ACTORS: ',${{ vars.RELEASE_ALLOWED_ACTORS }},'
@@ -33,6 +38,17 @@ stages:
               ref: ${{ atomgit.ref }}
               submodules: recursive
 
+          - name: 设置补包日期
+            if: ${{ atomgit.event_name == 'Manual' }}
+            env:
+              BUILD_DATE: ${{ inputs.build_date }}
+            run: |
+              if [[ ! "${BUILD_DATE}" =~ ^[0-9]{8}$ ]]; then
+                echo "Error: build_date must contain eight digits in YYYYMMDD format" >&2
+                exit 1
+              fi
+              printf 'NIGHTLY_BUILD_DATE=%s\n' "${BUILD_DATE}" >> "${ATOMGIT_ENV}"
+
           - name: 编译打包
             run: |
               set -ex
@@ -53,6 +69,11 @@ stages:
 
               # 创建构建输出目录
               mkdir -p ${WORKSPACE}/BeiMing_output
+
+              build_date_args=()
+              if [ "${{ atomgit.event_name }}" = "Manual" ]; then
+                build_date_args=(--build_date "${NIGHTLY_BUILD_DATE:?manual build date is missing}")
+              fi
 
               # 支持 Python 3.10 ~ 3.13 多版本 wheel 构建
               python_multi_versions=("cp310-cp310" "cp311-cp311" "cp312-cp312" "cp313-cp313")
@@ -75,7 +96,12 @@ stages:
 
                   # 执行构建脚本
                   cd ${WORKSPACE}/
-                  bash script/build_and_pack_run.sh --build_hcom ON --build_python_whl_type daily
+                  bash script/build_and_pack_run.sh \
+                    --build_test ON \
+                    --build_hcom ON \
+                    --build_etcd_backend ON \
+                    --build_python_whl_type daily \
+                    "${build_date_args[@]}"
 
                   # 收集所有 wheel 包到输出目录
                   find output/ -name "*.whl" | xargs -i cp -rf {} ${WORKSPACE}/BeiMing_output/
@@ -104,6 +130,17 @@ stages:
               ref: ${{ atomgit.ref }}
               submodules: recursive
 
+          - name: 设置补包日期
+            if: ${{ atomgit.event_name == 'Manual' }}
+            env:
+              BUILD_DATE: ${{ inputs.build_date }}
+            run: |
+              if [[ ! "${BUILD_DATE}" =~ ^[0-9]{8}$ ]]; then
+                echo "Error: build_date must contain eight digits in YYYYMMDD format" >&2
+                exit 1
+              fi
+              printf 'NIGHTLY_BUILD_DATE=%s\n' "${BUILD_DATE}" >> "${ATOMGIT_ENV}"
+
           - name: 编译打包
             run: |
               set -ex
@@ -124,6 +161,11 @@ stages:
 
               # 创建构建输出目录
               mkdir -p ${WORKSPACE}/BeiMing_output
+
+              build_date_args=()
+              if [ "${{ atomgit.event_name }}" = "Manual" ]; then
+                build_date_args=(--build_date "${NIGHTLY_BUILD_DATE:?manual build date is missing}")
+              fi
 
               # 支持 Python 3.10 ~ 3.13 多版本 wheel 构建
               python_multi_versions=("cp310-cp310" "cp311-cp311" "cp312-cp312" "cp313-cp313")
@@ -146,7 +188,12 @@ stages:
 
                   # 执行构建脚本
                   cd ${WORKSPACE}/
-                  bash script/build_and_pack_run.sh --build_hcom ON --build_python_whl_type daily
+                  bash script/build_and_pack_run.sh \
+                    --build_test ON \
+                    --build_hcom ON \
+                    --build_etcd_backend ON \
+                    --build_python_whl_type daily \
+                    "${build_date_args[@]}"
 
                   # 收集所有 wheel 包到输出目录
                   find output/ -name "*.whl" | xargs -i cp -rf {} ${WORKSPACE}/BeiMing_output/

@@ -76,7 +76,11 @@ stages:
 
                   # 执行构建脚本
                   cd ${WORKSPACE}/
-                  bash script/build_and_pack_run.sh --build_hcom ON --build_python_whl_type ${build_type}
+                  bash script/build_and_pack_run.sh \
+                    --build_test ON \
+                    --build_hcom ON \
+                    --build_etcd_backend ON \
+                    --build_python_whl_type "${build_type}"
 
                   # 收集所有 wheel 包到输出目录
                   find output/ -name "*.whl" | xargs -i cp -rf {} ${WORKSPACE}/BeiMing_output/
@@ -165,7 +169,11 @@ stages:
 
                   # 执行构建脚本
                   cd ${WORKSPACE}/
-                  bash script/build_and_pack_run.sh --build_hcom ON --build_python_whl_type ${build_type}
+                  bash script/build_and_pack_run.sh \
+                    --build_test ON \
+                    --build_hcom ON \
+                    --build_etcd_backend ON \
+                    --build_python_whl_type "${build_type}"
 
                   # 收集所有 wheel 包到输出目录
                   find output/ -name "*.whl" | xargs -i cp -rf {} ${WORKSPACE}/BeiMing_output/
