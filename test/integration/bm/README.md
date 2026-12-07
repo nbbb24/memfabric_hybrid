@@ -2,9 +2,9 @@
 
 ## 目录职责
 
-- `config.py` 保存一次 pytest 运行的固定配置，校验容量、设备和超时。
+- `config.py` 保存 DRAM 池和纯 HBM 池的配置，校验容量、设备和超时。
 - `conftest.py` 解析命令行参数，只在 BM 用例执行时选择设备，并维护全运行失败状态。
-- `bm_runtime.py` 管理一个延迟启动的双 worker BM 池。它在首个用例启动，在运行结束或首次失败时关闭。
+- `bm_runtime.py` 管理延迟启动的双 worker BM 池。切换池类型前释放上一组 worker，运行结束或首次失败时释放当前 worker。
 - `helpers.py` 提供 buffer 分配、注册清理、数据生成和校验。
 - [`../ascend_devices.py`](../ascend_devices.py) 负责设备映射和选卡，BM 与 Trans 共用。
 - `copy_data_batch/` 每个文件一个 pytest class。class 实现 `setup(ctx)`、`run(ctx)` 和 `teardown(ctx)`。
@@ -26,7 +26,8 @@ pytest test/integration/bm/copy_data/test_copy_data_001.py -v -s
 pytest test/integration/bm/copy_data_batch/test_copy_data_batch_001.py -v -s
 ```
 
-池容量参数以字节为单位，超时参数以秒为单位，且必须为有限正数。以下参数值与默认配置相同：
+池容量参数以字节为单位，超时参数以秒为单位，且必须为有限正数。以下参数值与 DRAM 用例的默认配置相同。
+完整运行时先执行 DRAM 用例，再切换到纯 HBM 池。HBM 池为每个 rank 分配 1 GiB，DRAM 容量为 0。
 
 ```bash
 pytest test/integration/bm -v -s --bm-protocol device_rdma \
@@ -38,7 +39,7 @@ pytest test/integration/bm -v -s --bm-protocol device_rdma \
 
 ## 添加用例
 
-在 `copy_data/`和`copy_data_batch/` 中新增测试文件，并在普通 pytest `Test...` class 中实现 `setup(ctx)`、`run(ctx)` 和
-`teardown(ctx)`。测试方法调用 `shared_pool.run(type(self))`。每个 class 的 setup、run 和 teardown 会在各自
-worker 中执行。场景目录保留 `__init__.py`，以区分不同场景下的同名测试模块。单个用例不能更改池配置；
-不同配置需要单独启动 pytest 调用。
+在对应目录中新增测试文件，并在普通 pytest `Test...` class 中实现 `setup(ctx)`、`run(ctx)` 和
+`teardown(ctx)`。DRAM 用例调用 `dram_pool.run(type(self))`，纯 HBM 用例调用 `hbm_pool.run(type(self))`。
+每个 class 的 setup、run 和 teardown 会在各自 worker 中执行。场景目录保留 `__init__.py`，
+以区分不同场景下的同名测试模块。

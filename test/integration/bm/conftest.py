@@ -23,6 +23,8 @@ os.environ.setdefault("PYTORCH_NPU_ALLOC_CONF", "expandable_segments:True")
 from config import (
     CHIP_PROTOCOL,
     COMMON,
+    DRAM_POOL,
+    HBM_POOL,
     PROTOCOL_DATA_OP_TYPE,
     skip_reason,
     validate_config,
@@ -44,11 +46,9 @@ def _boolean(value):
 
 @dataclass
 class BmRun:
-    config: pytest.Config
     pool: object | None = None
     failure_nodeid: str | None = None
     failure_reason: str | None = None
-    close_started: bool = False
 
     def failed(self):
         return self.failure_nodeid is not None
@@ -63,11 +63,11 @@ class BmRun:
             self.failure_reason = f"{self.failure_reason}; pool cleanup: {cleanup_error}"
 
     def close_pool(self):
-        if self.pool is None or self.close_started:
+        if self.pool is None:
             return None
-        self.close_started = True
+        pool, self.pool = self.pool, None
         try:
-            self.pool.close()
+            pool.close()
         except Exception as exc:
             LOG.exception("BM pool cleanup failed")
             return exc
@@ -95,35 +95,39 @@ def pytest_addoption(parser):
         metavar="true|false",
     )
     group.addoption("--bm-world-size", type=int, default=COMMON["world_size"])
-    group.addoption("--bm-local-dram-size", type=int, default=COMMON["local_dram_size"])
-    group.addoption("--bm-max-dram-size", type=int, default=COMMON["max_dram_size"])
-    group.addoption("--bm-local-hbm-size", type=int, default=COMMON["local_hbm_size"])
-    group.addoption("--bm-max-hbm-size", type=int, default=COMMON["max_hbm_size"])
+    group.addoption("--bm-local-dram-size", type=int, default=DRAM_POOL["local_dram_size"])
+    group.addoption("--bm-max-dram-size", type=int, default=DRAM_POOL["max_dram_size"])
+    group.addoption("--bm-local-hbm-size", type=int, default=DRAM_POOL["local_hbm_size"])
+    group.addoption("--bm-max-hbm-size", type=int, default=DRAM_POOL["max_hbm_size"])
     group.addoption("--bm-setup-timeout", type=float, default=COMMON["setup_timeout"])
     group.addoption("--bm-case-timeout", type=float, default=COMMON["case_timeout"])
     group.addoption("--bm-cleanup-timeout", type=float, default=COMMON["cleanup_timeout"])
 
 
-def _config(config, devices, chip=None):
-    selected = dict(COMMON)
-    selected.update(
-        {
-            "devices": list(devices),
-            "enable_56bits_gva": config.getoption("--bm-enable-56bit"),
-            "world_size": config.getoption("--bm-world-size"),
-            "local_dram_size": config.getoption("--bm-local-dram-size"),
-            "max_dram_size": config.getoption("--bm-max-dram-size"),
-            "local_hbm_size": config.getoption("--bm-local-hbm-size"),
-            "max_hbm_size": config.getoption("--bm-max-hbm-size"),
-            "setup_timeout": config.getoption("--bm-setup-timeout"),
-            "case_timeout": config.getoption("--bm-case-timeout"),
-            "cleanup_timeout": config.getoption("--bm-cleanup-timeout"),
-            "store_url": config.getoption("--bm-store-url"),
-            "nic": config.getoption("--bm-nic"),
-        }
-    )
-    selected["protocol"] = config.getoption("--bm-protocol") or CHIP_PROTOCOL.get(chip, "")
-    return selected
+def _dram_pool_config(config):
+    return {
+        "pool": DRAM_POOL["pool"],
+        "local_dram_size": config.getoption("--bm-local-dram-size"),
+        "max_dram_size": config.getoption("--bm-max-dram-size"),
+        "local_hbm_size": config.getoption("--bm-local-hbm-size"),
+        "max_hbm_size": config.getoption("--bm-max-hbm-size"),
+    }
+
+
+def _config(config, devices, pool_config, chip=None):
+    return {
+        **COMMON,
+        **pool_config,
+        "protocol": config.getoption("--bm-protocol") or CHIP_PROTOCOL.get(chip, ""),
+        "devices": list(devices),
+        "enable_56bits_gva": config.getoption("--bm-enable-56bit"),
+        "world_size": config.getoption("--bm-world-size"),
+        "setup_timeout": config.getoption("--bm-setup-timeout"),
+        "case_timeout": config.getoption("--bm-case-timeout"),
+        "cleanup_timeout": config.getoption("--bm-cleanup-timeout"),
+        "store_url": config.getoption("--bm-store-url"),
+        "nic": config.getoption("--bm-nic"),
+    }
 
 
 def pytest_configure(config):
@@ -131,11 +135,12 @@ def pytest_configure(config):
     workers = config.getoption("numprocesses", default=0)
     if workers not in (None, 0, "0"):
         raise pytest.UsageError("BM tests require one pytest process; do not use pytest-xdist -n")
+    devices = config.getoption("--bm-devices") or COMMON["devices"]
     try:
-        validate_config(_config(config, config.getoption("--bm-devices") or COMMON["devices"]))
+        validate_config(_config(config, devices, _dram_pool_config(config)))
     except ValueError as exc:
         raise pytest.UsageError(str(exc)) from exc
-    config.stash[_BM_RUN] = BmRun(config)
+    config.stash[_BM_RUN] = BmRun()
 
 
 def _is_bm_item(item):
@@ -144,6 +149,17 @@ def _is_bm_item(item):
     except ValueError:
         return False
     return True
+
+
+@pytest.hookimpl(trylast=True)
+def pytest_collection_modifyitems(items):
+    positions = [index for index, item in enumerate(items) if _is_bm_item(item)]
+    grouped = sorted(
+        (items[index] for index in positions),
+        key=lambda item: "hbm_pool" in getattr(item, "fixturenames", ()),
+    )
+    for index, item in zip(positions, grouped):
+        items[index] = item
 
 
 def _skip_after_failure(item):
@@ -180,39 +196,59 @@ def pytest_runtest_makereport(item, call):
 
 
 @pytest.fixture(scope="session")
-def shared_pool(request):
-    from bm_runtime import Pool
-
+def bm_run(request):
     state = request.config.stash[_BM_RUN]
-    _skip_after_failure(request.node)
-    if state.pool is None:
-        chip = request.config.getoption("--bm-chip")
-        if chip is None and sys.platform == "linux":
-            chip = detect_chip()
-            if chip is None:
-                raise pytest.UsageError("Unable to auto-detect chip; pass --bm-chip explicitly")
-        requested = request.config.getoption("--bm-devices")
-        devices = requested or COMMON["devices"]
-        if sys.platform == "linux":
-            try:
-                devices = select_devices(chip, requested=requested, count=2)
-            except ValueError as exc:
-                raise pytest.UsageError(str(exc)) from exc
-            if devices is None:
-                raise pytest.UsageError("Unable to select two healthy Ascend devices; pass --bm-devices explicitly")
-        LOG.info("BM worker device IDs: %s", devices)
-        selected = _config(request.config, devices, chip)
-        reason = skip_reason(selected, chip)
-        if reason:
-            pytest.skip(reason)
-        try:
-            validate_config(selected)
-        except ValueError as exc:
-            raise pytest.UsageError(str(exc)) from exc
-        state.pool = Pool(selected)
     try:
-        yield state.pool
+        yield state
     finally:
         cleanup_error = state.close_pool()
         if cleanup_error is not None and not state.failed():
             raise cleanup_error
+
+
+def _get_pool(request, state, pool_config):
+    from bm_runtime import Pool
+
+    _skip_after_failure(request.node)
+    if state.pool is not None and state.pool.config["pool"] == pool_config["pool"]:
+        return state.pool
+
+    cleanup_error = state.close_pool()
+    if cleanup_error is not None:
+        raise cleanup_error
+
+    chip = request.config.getoption("--bm-chip")
+    if chip is None and sys.platform == "linux":
+        chip = detect_chip()
+        if chip is None:
+            raise pytest.UsageError("Unable to auto-detect chip; pass --bm-chip explicitly")
+    requested = request.config.getoption("--bm-devices")
+    devices = requested or COMMON["devices"]
+    if sys.platform == "linux":
+        try:
+            devices = select_devices(chip, requested=requested, count=2)
+        except ValueError as exc:
+            raise pytest.UsageError(str(exc)) from exc
+        if devices is None:
+            raise pytest.UsageError("Unable to select two healthy Ascend devices; pass --bm-devices explicitly")
+    LOG.info("BM %s pool worker device IDs: %s", pool_config["pool"], devices)
+    selected = _config(request.config, devices, pool_config, chip)
+    reason = skip_reason(selected, chip)
+    if reason:
+        pytest.skip(reason)
+    try:
+        validate_config(selected)
+    except ValueError as exc:
+        raise pytest.UsageError(str(exc)) from exc
+    state.pool = Pool(selected)
+    return state.pool
+
+
+@pytest.fixture
+def dram_pool(request, bm_run):
+    return _get_pool(request, bm_run, _dram_pool_config(request.config))
+
+
+@pytest.fixture
+def hbm_pool(request, bm_run):
+    return _get_pool(request, bm_run, HBM_POOL)

@@ -23,8 +23,8 @@ class TestCopyDataBatch009:
     BLOCK_BYTES = 8 << 20
     SEED = 8105
 
-    def test_batch_copy_g2g(self, shared_pool):
-        shared_pool.run(type(self))
+    def test_batch_copy_g2g(self, dram_pool):
+        dram_pool.run(type(self))
 
     def setup(self, ctx):
         self.expected, self.buffers = [], []

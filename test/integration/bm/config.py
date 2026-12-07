@@ -26,16 +26,14 @@ SUPPORTED = [
     {"protocol": "device_sdma", "pool": "dram", "chips": ["A3"], "implemented": True},
     {"protocol": "device_urma", "pool": "dram", "chips": ["A5"], "implemented": True},
     {"protocol": "host_tcp", "pool": "dram", "chips": ["A2", "A3", "A5"], "implemented": True},
+    {"protocol": "device_rdma", "pool": "hbm", "chips": ["A2"], "implemented": True},
+    {"protocol": "device_sdma", "pool": "hbm", "chips": ["A3"], "implemented": True},
+    {"protocol": "device_urma", "pool": "hbm", "chips": ["A5"], "implemented": True},
 ]
 COMMON = {
     "protocol": "",
-    "pool": "dram",
     "chips": [],
     "world_size": 256,
-    "local_dram_size": GIB,
-    "max_dram_size": TIB,
-    "local_hbm_size": 0,
-    "max_hbm_size": 0,
     "enable_56bits_gva": True,
     "devices": [0, 1],
     "store_url": "tcp://127.0.0.1:29300",
@@ -43,6 +41,20 @@ COMMON = {
     "setup_timeout": 180.0,
     "case_timeout": 120.0,
     "cleanup_timeout": 60.0,
+}
+DRAM_POOL = {
+    "pool": "dram",
+    "local_dram_size": GIB,
+    "max_dram_size": TIB,
+    "local_hbm_size": 0,
+    "max_hbm_size": 0,
+}
+HBM_POOL = {
+    "pool": "hbm",
+    "local_dram_size": 0,
+    "max_dram_size": 0,
+    "local_hbm_size": GIB,
+    "max_hbm_size": GIB,
 }
 
 

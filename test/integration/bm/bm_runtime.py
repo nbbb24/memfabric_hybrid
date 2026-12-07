@@ -74,7 +74,9 @@ class NativeRank:
             for key in ("local_dram_size", "max_dram_size", "local_hbm_size", "max_hbm_size", "enable_56bits_gva")
         }
         # SDMA DRAM buffers are accessed by the CPU when test data is prepared.
-        flags = (1 << 9) if protocol == "device_sdma" else 0  # SMEM_BM_FLAG_DRAM_MAP_HOST_VA
+        flags = 0
+        if protocol == "device_sdma" and sizes["max_dram_size"] > 0:
+            flags = 1 << 9  # SMEM_BM_FLAG_DRAM_MAP_HOST_VA
         self.handle = bm.create2(id=0, data_op_type=data_op_type, flags=flags, **sizes)
         if self.handle is None:
             raise RuntimeError("bm.create2 returned None")

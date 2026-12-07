@@ -23,8 +23,8 @@ class TestCopyDataBatch007:
     BLOCK_BYTES = 8 << 20
     SEED = 6103
 
-    def test_batch_copy_gh2h(self, shared_pool):
-        shared_pool.run(type(self))
+    def test_batch_copy_gh2h(self, dram_pool):
+        dram_pool.run(type(self))
 
     def setup(self, ctx):
         self.expected, self.buffers = [], []

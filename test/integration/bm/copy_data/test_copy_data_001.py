@@ -24,8 +24,8 @@ class TestCopyData001:
     BLOCK_BYTES = 8 << 20
     SEED = 9015
 
-    def test_copy_gh2l(self, shared_pool):
-        shared_pool.run(type(self))
+    def test_copy_gh2l(self, dram_pool):
+        dram_pool.run(type(self))
 
     def setup(self, ctx):
         self.expected, self.buffers, self.owned_npu, self.registered = [], [], [], []
