@@ -24,7 +24,7 @@ G2G: copy data from global memory space to global memory space
 
 ### 使用简介
 
-详情请参见 [bm_example](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/benchmark/bm/README.md)，简单概述如下：
+详情请参见 [memory_pool示例](https://gitcode.com/Ascend/memfabric_hybrid/blob/master/examples/memory_pool/README.md)，简单概述如下：
 
 **C接口使用方式**
 

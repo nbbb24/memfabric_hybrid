@@ -181,8 +181,3 @@ if (BUILD_UT STREQUAL "ON")
     message(STATUS "BUILD_UT = ON, add compile gov")
     add_subdirectory(test)
 endif ()
-
-if ("${BUILD_TEST}" STREQUAL "ON")
-    add_subdirectory(benchmark/bm)
-    add_subdirectory(benchmark/transfer/perf_cpp)
-endif ()
