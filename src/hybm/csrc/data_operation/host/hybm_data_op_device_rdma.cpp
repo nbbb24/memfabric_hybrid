@@ -961,52 +961,86 @@ Result DataOpDeviceRDMA::BatchDataCopyLocalBatch(hybm_batch_copy_params &params,
                                  stream);
 }
 
+namespace {
+// 把一条 (local, global, size) 追加到按 rank 聚合的描述符表。
+void AppendCopyDescriptor(std::unordered_map<uint32_t, CopyDescriptor> &target, uint32_t rank, void *local,
+                          void *global, uint64_t count)
+{
+    auto iter = target.find(rank);
+    if (iter == target.end()) {
+        CopyDescriptor desc{};
+        desc.localAddrs.push_back(local);
+        desc.globalAddrs.push_back(global);
+        desc.counts.push_back(count);
+        target.emplace(rank, std::move(desc));
+        return;
+    }
+    iter->second.localAddrs.push_back(local);
+    iter->second.globalAddrs.push_back(global);
+    iter->second.counts.push_back(count);
+}
+
+// 已注册区间缓存：命中缓存区间直接判定已注册，跨出区间才查一次注册表。
+// 只做加速，不依赖地址连续或同批同 MR；不支持区间查询的传输层退回逐条查询。
+class RegisteredRangeCache {
+public:
+    RegisteredRangeCache(transport::TransportManager *manager, bool enabled) noexcept
+        : manager_(manager), enabled_(enabled),
+          rangeQuery_(enabled && manager_ != nullptr && manager_->SupportsRegisteredRange())
+    {}
+
+    bool IsRegistered(uint64_t addr, uint64_t size) noexcept
+    {
+        if (!enabled_) {
+            return false;
+        }
+        if (!rangeQuery_) {
+            return manager_->QueryHasRegistered(addr, size);
+        }
+        if (haveRange_ && addr >= begin_ && addr <= end_ && size <= end_ - addr) {
+            return true;
+        }
+        uint64_t begin = 0U;
+        uint64_t end = 0U;
+        if (!manager_->QueryRegisteredRange(addr, size, begin, end)) {
+            return false;
+        }
+        begin_ = begin;
+        end_ = end;
+        haveRange_ = true;
+        return true;
+    }
+
+private:
+    transport::TransportManager *manager_{nullptr};
+    bool enabled_{false};
+    bool rangeQuery_{false};
+    uint64_t begin_{0U};
+    uint64_t end_{0U};
+    bool haveRange_{false};
+};
+} // namespace
+
 void DataOpDeviceRDMA::ClassifyDataAddr(void **globalAddrs, void **localAddrs, const uint64_t *counts,
                                         uint32_t batchSize, std::unordered_map<uint32_t, CopyDescriptor> &registered,
                                         std::unordered_map<uint32_t, CopyDescriptor> &localed,
                                         std::unordered_map<uint32_t, CopyDescriptor> &notRegistered,
                                         uint32_t globalRankId) noexcept
 {
+    // 逐条 QueryHasRegistered 每次都要加锁查注册表。支持返回 MR 区间的传输层可缓存命中区间：
+    // 地址仍在区间内就直接判定已注册，跨出区间才重新查询，不依赖地址连续或同批同 MR。
+    RegisteredRangeCache rangeCache(transportManager_.get(), !useHcomm_);
     for (size_t i = 0; i < batchSize; ++i) {
+        void *local = localAddrs[i];
+        void *global = globalAddrs[i];
         if (globalRankId == rankId_) {
-            auto iter = localed.find(globalRankId);
-            if (iter == localed.end()) {
-                CopyDescriptor desc{};
-                desc.localAddrs.push_back(localAddrs[i]);
-                desc.globalAddrs.push_back(globalAddrs[i]);
-                desc.counts.push_back(counts[i]);
-                localed.emplace(std::make_pair(globalRankId, desc));
-            } else {
-                iter->second.localAddrs.push_back(localAddrs[i]);
-                iter->second.globalAddrs.push_back(globalAddrs[i]);
-                iter->second.counts.push_back(counts[i]);
-            }
-        } else if (useHcomm_ || !transportManager_->QueryHasRegistered((uint64_t)localAddrs[i], counts[i])) {
-            auto iter = notRegistered.find(globalRankId);
-            if (iter == notRegistered.end()) {
-                CopyDescriptor desc{};
-                desc.localAddrs.push_back(localAddrs[i]);
-                desc.globalAddrs.push_back(globalAddrs[i]);
-                desc.counts.push_back(counts[i]);
-                notRegistered.emplace(std::make_pair(globalRankId, desc));
-            } else {
-                iter->second.localAddrs.push_back(localAddrs[i]);
-                iter->second.globalAddrs.push_back(globalAddrs[i]);
-                iter->second.counts.push_back(counts[i]);
-            }
+            AppendCopyDescriptor(localed, globalRankId, local, global, counts[i]);
+            continue;
+        }
+        if (rangeCache.IsRegistered(reinterpret_cast<uint64_t>(local), counts[i])) {
+            AppendCopyDescriptor(registered, globalRankId, local, global, counts[i]);
         } else {
-            auto iter = registered.find(globalRankId);
-            if (iter == registered.end()) {
-                CopyDescriptor desc{};
-                desc.localAddrs.push_back(localAddrs[i]);
-                desc.globalAddrs.push_back(globalAddrs[i]);
-                desc.counts.push_back(counts[i]);
-                registered.emplace(std::make_pair(globalRankId, desc));
-            } else {
-                iter->second.localAddrs.push_back(localAddrs[i]);
-                iter->second.globalAddrs.push_back(globalAddrs[i]);
-                iter->second.counts.push_back(counts[i]);
-            }
+            AppendCopyDescriptor(notRegistered, globalRankId, local, global, counts[i]);
         }
     }
 }

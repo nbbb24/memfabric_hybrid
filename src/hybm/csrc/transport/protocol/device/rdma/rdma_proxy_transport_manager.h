@@ -43,6 +43,11 @@ public:
     Result RegisterMemoryRegion(const TransportMemoryRegion &mr) override;
     Result UnregisterMemoryRegion(uint64_t addr) override;
     bool QueryHasRegistered(uint64_t addr, uint64_t size) override;
+    bool QueryRegisteredRange(uint64_t addr, uint64_t size, uint64_t &mrBegin, uint64_t &mrEnd) override;
+    bool SupportsRegisteredRange() const noexcept override
+    {
+        return true;
+    }
     Result QueryMemoryKey(uint64_t addr, TransportMemoryKey &key) override;
     void UpdateMemoryKey(TransportMemoryKey &key, void *addr) override;
     std::vector<uint32_t> GetConnectedProtocols(uint32_t rankId) const override;
@@ -88,6 +93,8 @@ private:
         uint64_t doorbellAddr{0};
         uint32_t dbIndex{0};
         uint32_t sqDepth{0};
+        // 本端 AI QP 创建时配置的发送 CQ 深度，用于按 CQE 预算限制单批大小
+        uint32_t sendCqDepth{0};
     };
     struct AicpuPending {
         bool pending{false};

@@ -210,6 +210,8 @@ typedef struct {
     uint32_t batchSize;
 } hybm_batch_copy_params;
 
+#define HYBM_RDMA_AICPU_SIGNAL_INTERVAL 512U
+
 #ifdef __cplusplus
 }
 #endif

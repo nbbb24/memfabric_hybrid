@@ -410,9 +410,10 @@ Result HybmConnBasedSegment::MapLocalProviderShmInternal(const HostExportInfo &i
 // Local pools use mapped size; remote providers cover their full rank window.
 // Reserved window holes are UNKNOWN; addresses outside all pools remain LOCAL_HOST.
 // Slice length does not define either range.
-HybmConnBasedSegment::AddressScope HybmConnBasedSegment::GetAddressScope(uint64_t gva) const noexcept
+HybmConnBasedSegment::AddressScope
+HybmConnBasedSegment::ClassifyGvaLocked(uint64_t gva, uint32_t &rank, const std::vector<uint32_t> *importedSnapshot,
+                                        uint32_t hintRank, uint64_t hintWindowBase) const noexcept
 {
-    std::shared_lock<std::shared_mutex> lock(mutex_);
     if (clusterRole_ == HYBM_CLUSTER_ROLE_DEFAULT) {
         return AddressScope::LOCAL_HOST;
     }
@@ -420,7 +421,12 @@ HybmConnBasedSegment::AddressScope HybmConnBasedSegment::GetAddressScope(uint64_
     if (globalBase == 0U || gva < globalBase || gva >= globalBase + totalVirtualSize_) {
         return AddressScope::LOCAL_HOST;
     }
-    const uint32_t rank = static_cast<uint32_t>((gva - globalBase) / options_.maxSize);
+    // 批量调用时地址通常落在同一个 rank 窗口内，复用上一次的窗口可省掉逐条除法。
+    if (hintRank != 0xFFFFFFFFU && gva >= hintWindowBase && gva - hintWindowBase < options_.maxSize) {
+        rank = hintRank;
+    } else {
+        rank = static_cast<uint32_t>((gva - globalBase) / options_.maxSize);
+    }
     const uint64_t windowBase = globalBase + options_.maxSize * rank;
     if (rank == localProviderRank_ && LocalProviderMapped()) {
         if (gva < windowBase + localShmSize_) {
@@ -433,7 +439,11 @@ HybmConnBasedSegment::AddressScope HybmConnBasedSegment::GetAddressScope(uint64_
             return AddressScope::LOCAL_PROVIDER_SHM;
         }
     }
-    if (importedProviders_.find(rank) != importedProviders_.end() && rank != localProviderRank_) {
+    const bool imported =
+        importedSnapshot == nullptr
+            ? (importedProviders_.find(rank) != importedProviders_.end())
+            : (std::find(importedSnapshot->begin(), importedSnapshot->end(), rank) != importedSnapshot->end());
+    if (imported && rank != localProviderRank_) {
         // 远端区间按窗口大小判：窗口内切片外的部分也属于远端 provider，绝不能当本地内存。
         return AddressScope::REMOTE_PROVIDER;
     }
@@ -447,6 +457,71 @@ HybmConnBasedSegment::AddressScope HybmConnBasedSegment::GetAddressScope(uint64_
                     << " windowBase:" << reinterpret_cast<void *>(windowBase) << " maxSize:" << options_.maxSize);
     }
     return AddressScope::UNKNOWN;
+}
+
+HybmConnBasedSegment::AddressScope HybmConnBasedSegment::GetAddressScope(uint64_t gva) const noexcept
+{
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    uint32_t rank = 0;
+    return ClassifyGvaLocked(gva, rank, nullptr);
+}
+
+// 批量分类：整批只加一次读锁；同批内 importedProviders_ 视为不变，用 rank 快照代替逐条哈希查找。
+void HybmConnBasedSegment::ClassifyGvaBatch(const uint64_t *gvas, size_t count, uint32_t *ranks,
+                                            AddressScope *scopes) const noexcept
+{
+    if (clusterRole_ == HYBM_CLUSTER_ROLE_DEFAULT) {
+        for (size_t i = 0; i < count; ++i) {
+            ranks[i] = 0;
+            scopes[i] = AddressScope::LOCAL_HOST;
+        }
+        return;
+    }
+    std::shared_lock<std::shared_mutex> lock(mutex_);
+    std::vector<uint32_t> importedSnapshot;
+    importedSnapshot.reserve(importedProviders_.size());
+    for (const auto &item : importedProviders_) {
+        importedSnapshot.push_back(item.first);
+    }
+    const uint64_t globalBase = reinterpret_cast<uint64_t>(globalVirtualAddress_);
+    const uint64_t globalEnd = globalBase + totalVirtualSize_;
+    const uint64_t windowSize = options_.maxSize;
+    uint32_t hintRank = 0xFFFFFFFFU;
+    uint64_t hintWindowBase = 0U;
+    uint64_t hintScopeEnd = 0U;
+    AddressScope hintScope = AddressScope::LOCAL_HOST;
+    for (size_t i = 0; i < count; ++i) {
+        const uint64_t gva = gvas[i];
+        ranks[i] = 0;
+        if (globalBase == 0U || gva < globalBase || gva >= globalEnd) {
+            scopes[i] = AddressScope::LOCAL_HOST;
+            continue;
+        }
+        // 同一 rank 窗口内、且没有越过 scope 边界时，直接复用上一次的分类结果。
+        if (hintRank != 0xFFFFFFFFU && gva >= hintWindowBase && gva - hintWindowBase < windowSize &&
+            gva < hintScopeEnd) {
+            ranks[i] = hintRank;
+            scopes[i] = hintScope;
+            continue;
+        }
+        scopes[i] = ClassifyGvaLocked(gva, ranks[i], &importedSnapshot, hintRank, hintWindowBase);
+        const uint64_t windowBase = globalBase + windowSize * ranks[i];
+        if (gva < windowBase || gva - windowBase >= windowSize) {
+            continue;
+        }
+        hintRank = ranks[i];
+        hintWindowBase = windowBase;
+        hintScope = scopes[i];
+        if (scopes[i] == AddressScope::LOCAL_PROVIDER_SHM) {
+            // 映射长度之后可能变成 UNKNOWN 或 REMOTE_PROVIDER，不能跨过边界复用。
+            hintScopeEnd = windowBase + localShmSize_;
+        } else if (scopes[i] == AddressScope::REMOTE_PROVIDER) {
+            // 远端 provider 按整个窗口判定。
+            hintScopeEnd = windowBase + windowSize;
+        } else {
+            hintScopeEnd = 0U;
+        }
+    }
 }
 
 Result HybmConnBasedSegment::OpenAndLockLocalShm(const std::string &shmPath, int &fd) noexcept

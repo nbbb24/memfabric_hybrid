@@ -41,23 +41,24 @@ constexpr uint32_t AI_WR_DEPTH_MAX = 32767;
 constexpr uint32_t AI_DEFAULT_SL = 4;
 constexpr int AI_OPBASE_QP_MODE_EXT = 4;
 
-uint32_t GetValidatedDepth(const std::string &envName, uint32_t envValue, uint32_t defaultValue, uint32_t minValue,
-                           uint32_t maxValue)
+// envValue 是 GetEnvStr 取到的值（未设置时为空），envName 单独传入，日志才能区分具体变量。
+uint32_t GetDepthFromEnv(const char *envName, const std::string &envValue, uint32_t defaultValue, uint32_t minValue,
+                         uint32_t maxValue)
 {
-    if (envValue < minValue || envValue > maxValue) {
-        BM_LOG_WARN(envName << " is invalid:" << envValue << ", use default:" << defaultValue);
+    if (envValue.empty()) {
         return defaultValue;
     }
-    return envValue;
-}
-
-uint32_t GetDepthFromEnv(const std::string &envName, uint32_t defaultValue, uint32_t minValue, uint32_t maxValue)
-{
     uint32_t value = 0;
-    if (!MfEnvUtil::GetOptionalUint(envName, value)) {
+    if (!MfEnvUtil::GetOptionalUint(envValue, value)) {
+        BM_LOG_WARN(envName << " is not a valid number: \"" << envValue << "\", use default: " << defaultValue);
         return defaultValue;
     }
-    return GetValidatedDepth(envName, value, defaultValue, minValue, maxValue);
+    if (value < minValue || value > maxValue) {
+        BM_LOG_WARN(envName << " is out of range [" << minValue << ", " << maxValue << "]: " << value
+                            << ", use default: " << defaultValue);
+        return defaultValue;
+    }
+    return value;
 }
 } // namespace
 
@@ -66,7 +67,10 @@ AicpuJoinableRanksQpManager::AicpuJoinableRanksQpManager(uint32_t userDeviceId, 
                                                          hybm_scene scene) noexcept
     : JoinableRanksQpManager(userDeviceId, deviceId, rankId, rankCount, devNet, scene)
 {
-    sendWrDepth_ = GetDepthFromEnv(env::MF_NPU_RDMA_MAX_SEND_WR, AI_MAX_SEND_WR, AI_WR_DEPTH_MIN, AI_WR_DEPTH_MAX);
+    sendWrDepth_ = GetDepthFromEnv("MF_NPU_RDMA_MAX_SEND_WR", env::MF_NPU_RDMA_MAX_SEND_WR, AI_MAX_SEND_WR,
+                                   AI_WR_DEPTH_MIN, AI_WR_DEPTH_MAX);
+    sendCqDepth_ = GetDepthFromEnv("MF_NPU_RDMA_SEND_CQ_DEPTH", env::MF_NPU_RDMA_SEND_CQ_DEPTH, AI_SEND_CQ_DEPTH,
+                                   AI_CQ_DEPTH_MIN, AI_CQ_DEPTH_MAX);
 }
 
 AicpuJoinableRanksQpManager::~AicpuJoinableRanksQpManager() noexcept
@@ -147,14 +151,12 @@ int AicpuJoinableRanksQpManager::CreateQpHandle(uint32_t rankId, void *&qpHandle
     HccpQpExtAttrs attrs{};
     attrs.qpMode = AI_OPBASE_QP_MODE_EXT;
     attrs.version = AI_QP_VERSION;
-    attrs.cqAttr.sendCqDepth =
-        GetDepthFromEnv(env::MF_NPU_RDMA_SEND_CQ_DEPTH, AI_SEND_CQ_DEPTH, AI_CQ_DEPTH_MIN, AI_CQ_DEPTH_MAX);
-    attrs.cqAttr.recvCqDepth =
-        GetDepthFromEnv(env::MF_NPU_RDMA_RECV_CQ_DEPTH, AI_RECV_CQ_DEPTH, AI_CQ_DEPTH_MIN, AI_CQ_DEPTH_MAX);
-    attrs.qp_attr.cap.max_send_wr =
-        GetDepthFromEnv(env::MF_NPU_RDMA_MAX_SEND_WR, AI_MAX_SEND_WR, AI_WR_DEPTH_MIN, AI_WR_DEPTH_MAX);
-    attrs.qp_attr.cap.max_recv_wr =
-        GetDepthFromEnv(env::MF_NPU_RDMA_MAX_RECV_WR, AI_MAX_RECV_WR, AI_WR_DEPTH_MIN, AI_WR_DEPTH_MAX);
+    attrs.cqAttr.sendCqDepth = sendCqDepth_;
+    attrs.cqAttr.recvCqDepth = GetDepthFromEnv("MF_NPU_RDMA_RECV_CQ_DEPTH", env::MF_NPU_RDMA_RECV_CQ_DEPTH,
+                                               AI_RECV_CQ_DEPTH, AI_CQ_DEPTH_MIN, AI_CQ_DEPTH_MAX);
+    attrs.qp_attr.cap.max_send_wr = sendWrDepth_;
+    attrs.qp_attr.cap.max_recv_wr = GetDepthFromEnv("MF_NPU_RDMA_MAX_RECV_WR", env::MF_NPU_RDMA_MAX_RECV_WR,
+                                                    AI_MAX_RECV_WR, AI_WR_DEPTH_MIN, AI_WR_DEPTH_MAX);
     attrs.qp_attr.cap.max_send_sge = AI_MAX_SEND_SGE;
     attrs.qp_attr.cap.max_recv_sge = AI_MAX_RECV_SGE;
     attrs.qp_attr.qp_type = IBV_QPT_RC;

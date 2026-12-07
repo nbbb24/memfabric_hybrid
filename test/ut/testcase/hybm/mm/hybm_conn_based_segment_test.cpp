@@ -145,6 +145,48 @@ TEST_F(HybmConnBasedSegmentTest, ReserveAndUnreserveMemorySpace_ManageAddressWin
     EXPECT_EQ(HybmVaManager::GetInstance().GetReservedCount(), 0U);
 }
 
+// 批量分类与逐条分类必须完全等价：覆盖同批交错的本机 provider SHM、映射末尾后的空洞、
+// 远端 provider、未导入窗口和窗口外地址。
+TEST_F(HybmConnBasedSegmentTest, ClassifyGvaBatch_MatchesPerItemClassification)
+{
+    auto options = MakeOptions(4U, 1U);
+    HybmConnBasedSegment segment(options, 0);
+    void *address = nullptr;
+    ASSERT_EQ(segment.ReserveMemorySpace(&address), BM_OK);
+    const uint64_t base = reinterpret_cast<uint64_t>(address);
+    const uint64_t window = options.maxSize;
+
+    segment.clusterRole_ = HYBM_CLUSTER_ROLE_PROXY;
+    segment.localProviderRank_ = 1U;
+    // 只需要非空，LocalProviderMapped() 用它判断 proxy 是否映射了本机 provider 池。
+    segment.localShmBase_ = reinterpret_cast<uint8_t *>(base + window);
+    segment.localShmSize_ = window / 2U;
+    segment.importedProviders_.clear();
+    segment.importedProviders_[0U] = HostExportInfo{};
+    segment.importedProviders_[2U] = HostExportInfo{};
+
+    const std::vector<uint64_t> gvas = {
+        base + window / 4U,               // rank0 远端 provider
+        base + window + window / 4U,      // 本机 provider SHM
+        base,                             // rank0 窗口起点
+        base + window + window * 3U / 4U, // 本机 provider 映射末尾之后的空洞
+        base + window * 2U + 1U,          // rank2 远端 provider
+        base + window * 3U + 1U,          // rank3 未导入窗口
+        base - 1U,                        // 窗口之前
+        base + window * 4U,               // 窗口末尾之外
+    };
+    std::vector<uint32_t> ranksBatch(gvas.size(), 0U);
+    std::vector<HybmConnBasedSegment::AddressScope> scopesBatch(gvas.size());
+    segment.ClassifyGvaBatch(gvas.data(), gvas.size(), ranksBatch.data(), scopesBatch.data());
+
+    for (size_t i = 0; i < gvas.size(); ++i) {
+        uint32_t rank = 0U;
+        const auto scope = segment.ClassifyGvaLocked(gvas[i], rank, nullptr);
+        EXPECT_EQ(scopesBatch[i], scope) << "scope mismatch, index=" << i;
+        EXPECT_EQ(ranksBatch[i], rank) << "rank mismatch, index=" << i;
+    }
+}
+
 TEST_F(HybmConnBasedSegmentTest, FixedAddressCanBeRetriedAfterMmapConflict)
 {
     ASSERT_EQ(HybmVaManager::GetInstance().Initialize(AscendSocType::ASCEND_910B), BM_OK);

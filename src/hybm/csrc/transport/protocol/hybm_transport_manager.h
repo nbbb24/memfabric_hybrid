@@ -54,6 +54,25 @@ public:
 
     virtual bool QueryHasRegistered(uint64_t addr, uint64_t size) = 0;
 
+    /*
+     * 查询覆盖 [addr, addr+size) 的注册区间。
+     * 默认不支持，返回 false；支持的实现返回命中 MR 的 [begin, end)，调用方可缓存该区间，
+     * 后续地址在区间内即可直接判断为已注册，不需要逐条查询。
+     */
+    virtual bool QueryRegisteredRange(uint64_t addr, uint64_t size, uint64_t &mrBegin, uint64_t &mrEnd)
+    {
+        (void)addr;
+        (void)size;
+        (void)mrBegin;
+        (void)mrEnd;
+        return false;
+    }
+
+    virtual bool SupportsRegisteredRange() const noexcept
+    {
+        return false;
+    }
+
     virtual Result QueryMemoryKey(uint64_t addr, TransportMemoryKey &key) = 0;
 
     virtual void UpdateMemoryKey(TransportMemoryKey &key, void *addr) = 0;

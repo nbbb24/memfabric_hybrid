@@ -49,6 +49,10 @@ public:
     {
         return sendWrDepth_;
     }
+    uint32_t GetSendCqDepth() const noexcept
+    {
+        return sendCqDepth_;
+    }
 
 protected:
     int CreateQpHandle(uint32_t rankId, void *&qpHandle) noexcept override;
@@ -71,6 +75,7 @@ private:
     AiQpRMAQueueInfo *qpInfo_{nullptr};
     uint32_t qpInfoSize_{0};
     uint32_t sendWrDepth_{0U};
+    uint32_t sendCqDepth_{0U};
 };
 
 } // namespace device

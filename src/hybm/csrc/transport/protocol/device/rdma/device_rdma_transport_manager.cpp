@@ -221,6 +221,18 @@ bool RdmaTransportManager::QueryHasRegistered(uint64_t addr, uint64_t size)
     return true;
 }
 
+bool RdmaTransportManager::QueryRegisteredRange(uint64_t addr, uint64_t size, uint64_t &mrBegin, uint64_t &mrEnd)
+{
+    ReadGuard lockGuard(lock_);
+    auto pos = registerMRS_.lower_bound(addr);
+    if (pos == registerMRS_.end() || pos->first + pos->second.size < addr + size) {
+        return false;
+    }
+    mrBegin = pos->first;
+    mrEnd = pos->first + pos->second.size;
+    return true;
+}
+
 Result RdmaTransportManager::QueryMemoryKey(uint64_t addr, TransportMemoryKey &key)
 {
     ReadGuard lockGuard(lock_);

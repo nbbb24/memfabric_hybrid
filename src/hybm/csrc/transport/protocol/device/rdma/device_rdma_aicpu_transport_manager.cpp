@@ -11,11 +11,13 @@
  */
 #include "device_rdma_aicpu_transport_manager.h"
 
+#include <algorithm>
 #include <cstdint>
 #include <mutex>
 #include <vector>
 
 #include "hybm_common_include.h"
+#include "hybm_def.h"
 #include "vendor/vendor_api.h"
 #include "aicpu_joinable_ranks_qp_manager.h"
 #include "hybm_kernel_hepler.h"
@@ -200,7 +202,14 @@ Result RdmaAicpuTransportManager::OpenDevice(const TransportOptions &options)
     BM_ASSERT_LOG_AND_RETURN(ret == BM_OK, "notify init failed: " << ret, ret);
     ranksMRs_.resize(rankCount_);
     rankMutex_ = std::vector<std::mutex>(rankCount_);
-    aicpuMaxSendNum_ = static_cast<AicpuJoinableRanksQpManager *>(qpManager_.get())->GetSendWrDepth() - UN40;
+    auto *aicpuQpMgr = static_cast<AicpuJoinableRanksQpManager *>(qpManager_.get());
+    // 每批 CQE = ceil(capacity/512) 个数据 + 批末 signal + notify；按 CQ 深度预留 2 条余量。
+    const uint32_t sendWrDepth = aicpuQpMgr->GetSendWrDepth();
+    const uint32_t sendCqDepth = aicpuQpMgr->GetSendCqDepth();
+    const uint32_t byWr = sendWrDepth > UN40 ? sendWrDepth - UN40 : 1U;
+    const uint32_t cqeBudget = sendCqDepth > 2U ? sendCqDepth - 2U : 1U;
+    const uint32_t byCqe = cqeBudget * HYBM_RDMA_AICPU_SIGNAL_INTERVAL;
+    aicpuMaxSendNum_ = std::max(1U, std::min(byWr, byCqe));
     BM_LOG_TRACE("open device with " << options << " success, aicpuMaxSendNum_:" << aicpuMaxSendNum_);
     return BM_OK;
 }

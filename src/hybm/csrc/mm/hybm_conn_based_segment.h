@@ -158,6 +158,7 @@ public:
         return localProviderRank_;
     }
     AddressScope GetAddressScope(uint64_t gva) const noexcept;
+    void ClassifyGvaBatch(const uint64_t *gvas, size_t count, uint32_t *ranks, AddressScope *scopes) const noexcept;
     std::unordered_map<uint32_t, HostExportInfo> GetImportedProviders() const
     {
         std::shared_lock<std::shared_mutex> lock(mutex_);
@@ -174,6 +175,8 @@ public:
     }
 
 private:
+    AddressScope ClassifyGvaLocked(uint64_t gva, uint32_t &rank, const std::vector<uint32_t> *importedSnapshot,
+                                   uint32_t hintRank = 0xFFFFFFFFU, uint64_t hintWindowBase = 0U) const noexcept;
     // 仅 proxy 使用此判据：provider 建池同样写 localShmBase_，不带角色区分会让 Unmap() 误走 proxy
     // 语义的解除路径，把 provider 自己的池换成 PROT_NONE（或直接 munmap）。
     bool LocalProviderMapped() const noexcept

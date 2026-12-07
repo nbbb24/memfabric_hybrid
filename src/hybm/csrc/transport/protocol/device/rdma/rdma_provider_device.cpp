@@ -36,6 +36,7 @@
 #include "hybm_networks_common.h"
 #include "hybm_ptracer.h"
 #include "hybm_va_manager.h"
+#include "mf_env_define.h"
 #include "mf_env_util.h"
 #include "mf_scope_guard.h"
 #include "provider_control_io.h"
@@ -63,8 +64,32 @@ constexpr uint32_t AI_MAX_SEND_WR = 8192;
 constexpr uint32_t AI_MAX_RECV_WR = 128;
 constexpr uint32_t AI_MAX_SEND_SGE = 1;
 constexpr uint32_t AI_MAX_RECV_SGE = 1;
+constexpr uint32_t AI_CQ_DEPTH_MIN = 64;
+constexpr uint32_t AI_CQ_DEPTH_MAX = 32768;
+constexpr uint32_t AI_WR_DEPTH_MIN = 64;
+constexpr uint32_t AI_WR_DEPTH_MAX = 32767;
 constexpr int HDC_TYPE_RDMA = 6;
 constexpr int HDC_TYPE_RDMA_V2 = 18;
+
+// envValue 是 GetEnvStr 取到的值（未设置时为空），envName 单独传入用于日志区分具体变量。
+uint32_t AiDepthFromEnv(const char *envName, const std::string &envValue, uint32_t defaultValue, uint32_t minValue,
+                        uint32_t maxValue)
+{
+    if (envValue.empty()) {
+        return defaultValue;
+    }
+    uint32_t value = 0;
+    if (!MfEnvUtil::GetOptionalUint(envValue, value)) {
+        BM_LOG_WARN(envName << " is not a valid number: \"" << envValue << "\", use default: " << defaultValue);
+        return defaultValue;
+    }
+    if (value < minValue || value > maxValue) {
+        BM_LOG_WARN(envName << " is out of range [" << minValue << ", " << maxValue << "]: " << value
+                            << ", use default: " << defaultValue);
+        return defaultValue;
+    }
+    return value;
+}
 
 // The runtime APIs act on the current device. RdmaProviderDeviceContext shares the
 // service between users of that device; different devices must each open it.
@@ -528,10 +553,16 @@ bool RdmaProviderDevice::CreateAiQp(void *&qpHandle, TypicalQp &localQp, HccpAiQ
     HccpQpExtAttrs attrs{};
     attrs.qpMode = QP_MODE;
     attrs.version = AI_QP_VERSION;
-    attrs.cqAttr.sendCqDepth = AI_SEND_CQ_DEPTH;
-    attrs.cqAttr.recvCqDepth = AI_RECV_CQ_DEPTH;
-    attrs.qp_attr.cap.max_send_wr = AI_MAX_SEND_WR;
-    attrs.qp_attr.cap.max_recv_wr = AI_MAX_RECV_WR;
+    attrs.cqAttr.sendCqDepth = AiDepthFromEnv("MF_NPU_RDMA_SEND_CQ_DEPTH", env::MF_NPU_RDMA_SEND_CQ_DEPTH,
+                                              AI_SEND_CQ_DEPTH, AI_CQ_DEPTH_MIN, AI_CQ_DEPTH_MAX);
+    attrs.cqAttr.recvCqDepth = AiDepthFromEnv("MF_NPU_RDMA_RECV_CQ_DEPTH", env::MF_NPU_RDMA_RECV_CQ_DEPTH,
+                                              AI_RECV_CQ_DEPTH, AI_CQ_DEPTH_MIN, AI_CQ_DEPTH_MAX);
+    attrs.qp_attr.cap.max_send_wr = AiDepthFromEnv("MF_NPU_RDMA_MAX_SEND_WR", env::MF_NPU_RDMA_MAX_SEND_WR,
+                                                   AI_MAX_SEND_WR, AI_WR_DEPTH_MIN, AI_WR_DEPTH_MAX);
+    attrs.qp_attr.cap.max_recv_wr = AiDepthFromEnv("MF_NPU_RDMA_MAX_RECV_WR", env::MF_NPU_RDMA_MAX_RECV_WR,
+                                                   AI_MAX_RECV_WR, AI_WR_DEPTH_MIN, AI_WR_DEPTH_MAX);
+    // cq_cstm=0 时 hccp 不导出 data_plane_info.scq，自己保存配置值供 proxy 计算 CQE 预算。
+    aiSendCqDepth = attrs.cqAttr.sendCqDepth;
     attrs.qp_attr.cap.max_send_sge = AI_MAX_SEND_SGE;
     attrs.qp_attr.cap.max_recv_sge = AI_MAX_RECV_SGE;
     attrs.qp_attr.qp_type = IBV_QPT_RC;
@@ -554,9 +585,9 @@ bool RdmaProviderDevice::CreateAiQp(void *&qpHandle, TypicalQp &localQp, HccpAiQ
     }
     FillTypicalQp(attr, localQp, qos);
     BM_LOG_INFO("AI QP created, phy=" << phyId << " aiQpAddr=0x" << std::hex << aiInfo.aiQpAddr << std::dec
-                                      << " sqIndex=" << aiInfo.sqIndex << " dbIndex=" << aiInfo.dbIndex
-                                      << " sqDepth=" << aiInfo.data_plane_info.sq.depth << " dbReg=0x" << std::hex
-                                      << aiInfo.data_plane_info.sq.db_reg << std::dec);
+                                      << " sqIndex=" << aiInfo.sqIndex << " dbIndex=" << aiInfo.dbIndex << " sqDepth="
+                                      << aiInfo.data_plane_info.sq.depth << " sendCqDepth=" << aiSendCqDepth
+                                      << " dbReg=0x" << std::hex << aiInfo.data_plane_info.sq.db_reg << std::dec);
     return true;
 }
 

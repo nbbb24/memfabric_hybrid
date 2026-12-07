@@ -22,6 +22,8 @@
 #include <vector>
 
 #include "hybm_logger.h"
+#include "hybm_def.h"
+#include "hybm_types.h"
 #include "hybm_va_manager.h"
 #include "hybm_define.h"
 #include "hybm_gva.h"
@@ -59,6 +61,8 @@ constexpr uint32_t DB_DIE_ID_MASK = 0x00FF0000U;
 constexpr uint32_t DB_DIE_ID_SHIFT = 16U;
 constexpr unsigned long RT_ASCEND910B1_ROCEE_BASE_ADDR = 0x2000000000UL;
 constexpr unsigned long RT_ASCEND910B1_ROCEE_VF_DB_CFG0_REG = 0x230UL;
+// AI QP 发送 CQ 深度未取到时的兜底值（与 rdma_provider_device 的 AI_SEND_CQ_DEPTH 一致）。
+constexpr uint32_t AICPU_DEFAULT_SEND_CQ_DEPTH = 8192U;
 
 // 线程内复用的 device 侧缓冲（段表 / 结果回读），避免每批 Malloc/Free。
 class AicpuDeviceBuffer {
@@ -280,6 +284,17 @@ bool RdmaProxyTransportManager::QueryHasRegistered(uint64_t addr, uint64_t size)
     return FindRegister(addr, entry) && size <= entry.size && addr - entry.hostAddr <= entry.size - size;
 }
 
+bool RdmaProxyTransportManager::QueryRegisteredRange(uint64_t addr, uint64_t size, uint64_t &mrBegin, uint64_t &mrEnd)
+{
+    RegisterEntry entry{};
+    if (!FindRegister(addr, entry) || size > entry.size || addr - entry.hostAddr > entry.size - size) {
+        return false;
+    }
+    mrBegin = entry.hostAddr;
+    mrEnd = entry.hostAddr + entry.size;
+    return true;
+}
+
 Result RdmaProxyTransportManager::QueryMemoryKey(uint64_t addr, TransportMemoryKey &key)
 {
     RegisterEntry entry{};
@@ -499,6 +514,7 @@ Result RdmaProxyTransportManager::ConnectProvider(uint32_t rankId, const Transpo
     link.doorbellAddr = aiInfo.data_plane_info.sq.db_reg;
     link.dbIndex = aiInfo.dbIndex;
     link.sqDepth = aiInfo.data_plane_info.sq.depth;
+    link.sendCqDepth = device_.GetAiSendCqDepth();
     {
         std::lock_guard<std::mutex> lock(mutex_);
         links_[rankId] = link;
@@ -746,7 +762,16 @@ int RdmaProxyTransportManager::SubmitAicpuBatch(uint32_t rankId, const DirectLin
         BM_LOG_ERROR("proxy aicpu: provider notify source missing, rankId=" << rankId);
         return BM_ERROR;
     }
-    const uint32_t capacity = std::min(aicpuMaxSendNum_, link.sqDepth - 1U);
+    const uint32_t chunk = link.sqDepth > UN40 ? link.sqDepth - UN40 : aicpuMaxSendNum_;
+    // 每批 CQE = ceil(capacity/512) 个数据 + 批末 signal + notify；按 CQ 深度预留 2 条余量。
+    const uint32_t cqDepth = link.sendCqDepth != 0U ? link.sendCqDepth : AICPU_DEFAULT_SEND_CQ_DEPTH;
+    const uint32_t cqeBudget = cqDepth > 2U ? cqDepth - 2U : 1U;
+    const uint32_t maxByCqe = cqeBudget * HYBM_RDMA_AICPU_SIGNAL_INTERVAL;
+    const uint32_t capacity = std::max(1U, std::min({chunk, link.sqDepth - 1U, maxByCqe}));
+    if (capacity < chunk) {
+        BM_LOG_WARN("proxy aicpu: capacity limited by CQ depth, rankId="
+                    << rankId << " sqDepth=" << link.sqDepth << " sendCqDepth=" << cqDepth << " capacity=" << capacity);
+    }
     if (capacity == 0U) {
         BM_LOG_ERROR("proxy aicpu: no SQ capacity, rankId=" << rankId << " depth=" << link.sqDepth);
         return BM_ERROR;
@@ -805,9 +830,12 @@ int RdmaProxyTransportManager::SubmitAicpuBatch(uint32_t rankId, const DirectLin
                 BM_LOG_ERROR("proxy aicpu: alloc segment buffer failed, bytes=" << bytes);
                 return BM_MALLOC_FAILED;
             }
-            if (VendorApi::Api()->Memcpy(segmentBuffer.Device(), bytes, segments.data(), bytes,
-                                         ACL_MEMCPY_HOST_TO_DEVICE) != BM_OK) {
-                BM_LOG_ERROR("proxy aicpu: copy segments failed, bytes=" << bytes);
+            const auto stageRet = VendorApi::Api()->Memcpy(segmentBuffer.Device(), bytes, segments.data(), bytes,
+                                                           ACL_MEMCPY_HOST_TO_DEVICE);
+            if (stageRet != BM_OK) {
+                BM_LOG_ERROR("proxy aicpu: copy segments failed, rankId=" << rankId << " ret=" << stageRet
+                                                                          << " offset=" << offset << " chunk=" << chunk
+                                                                          << " bytes=" << bytes);
                 return BM_ERROR;
             }
             if (!outBuffer.Ensure(sizeof(aicpu::RdmaAicpuOut))) {
@@ -1080,22 +1108,36 @@ Result RdmaProxyTransportManager::RemoteBatchIO(uint32_t rankId, const CopyDescr
         rkey = link.rkey;
         notifySourceAddr = link.notifySourceAddr;
         notifySourceRkey = link.notifySourceRkey;
+        // 缓存上一个命中的注册项，未命中（含跨 MR）回退全量查找。
+        const RegisterEntry *cachedReg = nullptr;
         for (size_t i = 0; i < count; ++i) {
             const auto lAddr = reinterpret_cast<uint64_t>(descriptor.localAddrs[i]);
             const auto rAddr = reinterpret_cast<uint64_t>(descriptor.globalAddrs[i]);
             const auto size = descriptor.counts[i];
-            auto reg = std::find_if(registers_.begin(), registers_.end(), [lAddr, size](const RegisterEntry &entry) {
-                return entry.active && ContainsAddressRange(entry.hostAddr, entry.size, lAddr, size);
-            });
-            if (reg == registers_.end() || !ContainsAddressRange(link.providerGvaBase, link.totalSize, rAddr, size) ||
+            if (cachedReg == nullptr || !ContainsAddressRange(cachedReg->hostAddr, cachedReg->size, lAddr, size)) {
+                auto reg =
+                    std::find_if(registers_.begin(), registers_.end(), [lAddr, size](const RegisterEntry &entry) {
+                        return entry.active && ContainsAddressRange(entry.hostAddr, entry.size, lAddr, size);
+                    });
+                if (reg == registers_.end()) {
+                    TP_TRACE_END(TP_HYBM_PROXY_IO_RESOLVE, 1);
+                    BM_LOG_ERROR("provider batch entry outside registered range, rank=" << rankId << " index=" << i
+                                                                                        << " size=" << size);
+                    return BM_INVALID_PARAM;
+                }
+                cachedReg = &(*reg);
+            }
+            if (!ContainsAddressRange(link.providerGvaBase, link.totalSize, rAddr, size) ||
                 size > std::numeric_limits<uint32_t>::max()) {
                 TP_TRACE_END(TP_HYBM_PROXY_IO_RESOLVE, 1);
-                BM_LOG_ERROR("provider batch entry outside registered range, rank=" << rankId << " index=" << i
-                                                                                    << " size=" << size);
+                BM_LOG_ERROR("provider batch entry outside provider GVA window or size exceeds u32, rank="
+                             << rankId << " index=" << i << " size=" << size << " remoteAddr=0x" << std::hex << rAddr
+                             << std::dec << " providerBase=0x" << std::hex << link.providerGvaBase << std::dec
+                             << " providerSize=" << link.totalSize);
                 return BM_INVALID_PARAM;
             }
-            localDvas[i] = reg->dva + (lAddr - reg->hostAddr);
-            lkeys[i] = reg->lkey;
+            localDvas[i] = cachedReg->dva + (lAddr - cachedReg->hostAddr);
+            lkeys[i] = cachedReg->lkey;
             remoteAddrs[i] = link.npuAddrBase + (rAddr - link.providerGvaBase);
         }
         TP_TRACE_END(TP_HYBM_PROXY_IO_RESOLVE, 0);

@@ -25,6 +25,7 @@
 #include "hybm_data_op_host_rdma.h"
 #include "hybm_data_op_host_shm.h"
 #include "hybm_conn_based_segment.h"
+#include "hybm_copy_group_classifier.h"
 #include "hybm_ex_info_transfer.h"
 #include "device_rdma_transport_manager.h"
 #include "rdma_provider_control_server.h"
@@ -1194,12 +1195,15 @@ int32_t MemEntityDefault::RemoveImported(const std::vector<uint32_t> &ranks) noe
     return BM_OK;
 }
 
-// host combo 组合下的本地地址判据：只有已知本地类别（本机普通内存或本机 provider 共享内存映射区）
-// 才允许走本地共享内存拷贝；未知归属（含窗口内池外空洞）一律按远端处理，避免跨机读写误落本机内存。
-static bool IsLocalAddressScope(HybmConnBasedSegment::AddressScope scope)
+// host combo 组合下的本地地址判据（IsLocalAddressScope）与批量分组逻辑见 hybm_copy_group_classifier.h：
+// 只有已知本地类别（本机普通内存或本机 provider 共享内存映射区）才允许走本地共享内存拷贝；
+// 未知归属（含窗口内池外空洞）一律按远端处理，避免跨机读写误落本机内存。
+static void InitGvaWindowResolver(GvaWindowResolver &resolver, const std::shared_ptr<MemSegment> &segment) noexcept
 {
-    return scope == HybmConnBasedSegment::AddressScope::LOCAL_HOST ||
-           scope == HybmConnBasedSegment::AddressScope::LOCAL_PROVIDER_SHM;
+    if (segment == nullptr) {
+        return;
+    }
+    resolver.Init(segment->GetGvaBase(), segment->GetGvaWindowSize(), segment->GetGvaTotalSize());
 }
 
 // The TRANS HBM segment may cover both HBM and DRAM rank windows.
@@ -1315,26 +1319,47 @@ int32_t MemEntityDefault::BatchCopyData(hybm_batch_copy_params &params, hybm_dat
     const bool hostCombo = connSegment != nullptr && connSegment->IsHostCombo();
     // 将所有地址按 srcRank - dstRank 分组，并按本地/远端 provider 拆成两组。
     TP_TRACE_BEGIN(TP_HYBM_BATCH_BUILD_GROUP_MAP);
-    for (uint32_t i = 0; i < params.batchSize; ++i) {
-        std::pair<uint32_t, uint32_t> p2pInfo;
-        ret = LocateAddrAndRank(params.sources[i], params.destinations[i], p2pInfo, connSegment.get());
-        if (ret != BM_OK) {
-            TP_TRACE_END(TP_HYBM_BATCH_BUILD_GROUP_MAP, ret);
-            BM_LOG_ERROR("failed to locate addr and rank, ret:"
-                         << ret << ", index:" << i << ", src:" << VaToStr(params.sources[i])
-                         << ", dest:" << VaToStr(params.destinations[i]) << ", size:" << params.dataSizes[i]);
-            return ret;
+    if (hostCombo) {
+        thread_local std::vector<uint64_t> srcVas;
+        thread_local std::vector<uint64_t> dstVas;
+        thread_local std::vector<uint32_t> srcWindowRanks;
+        thread_local std::vector<uint32_t> dstWindowRanks;
+        thread_local std::vector<HybmConnBasedSegment::AddressScope> srcScopes;
+        thread_local std::vector<HybmConnBasedSegment::AddressScope> dstScopes;
+        const size_t count = params.batchSize;
+        srcVas.resize(count);
+        dstVas.resize(count);
+        srcWindowRanks.resize(count);
+        dstWindowRanks.resize(count);
+        srcScopes.resize(count);
+        dstScopes.resize(count);
+        for (size_t i = 0; i < count; ++i) {
+            srcVas[i] = reinterpret_cast<uint64_t>(params.sources[i]);
+            dstVas[i] = reinterpret_cast<uint64_t>(params.destinations[i]);
         }
-        bool local = true;
-        if (hostCombo) {
-            // 与 CopyData 同判据：device VA 与未知归属（含窗口内池外空洞）一律按远端处理。
-            local = IsLocalCopyAddress(params.sources[i], *connSegment) &&
-                    IsLocalCopyAddress(params.destinations[i], *connSegment);
-        }
-        if (local) {
+        connSegment->ClassifyGvaBatch(srcVas.data(), count, srcWindowRanks.data(), srcScopes.data());
+        connSegment->ClassifyGvaBatch(dstVas.data(), count, dstWindowRanks.data(), dstScopes.data());
+        const bool hostProxy = connSegment->IsHostProxy();
+        // 分类与分组逻辑在 hybm_copy_group_classifier：窗口 rank 解析带缓存，整批只解析一次。
+        CopyGroupClassifyContext classifyCtx{};
+        classifyCtx.selfRank = options_.rankId;
+        classifyCtx.hostProxy = hostProxy;
+        InitGvaWindowResolver(classifyCtx.hbm, hbmSegment_);
+        InitGvaWindowResolver(classifyCtx.dram, dramSegment_);
+        BuildCopyGroupMaps(count, srcVas.data(), dstVas.data(), srcScopes.data(), dstScopes.data(), classifyCtx,
+                           localOptions.groupMap, remoteOptions.groupMap);
+    } else {
+        for (uint32_t i = 0; i < params.batchSize; ++i) {
+            std::pair<uint32_t, uint32_t> p2pInfo;
+            ret = LocateAddrAndRank(params.sources[i], params.destinations[i], p2pInfo, connSegment.get());
+            if (ret != BM_OK) {
+                TP_TRACE_END(TP_HYBM_BATCH_BUILD_GROUP_MAP, ret);
+                BM_LOG_ERROR("failed to locate addr and rank, ret:"
+                             << ret << ", index:" << i << ", src:" << VaToStr(params.sources[i])
+                             << ", dest:" << VaToStr(params.destinations[i]) << ", size:" << params.dataSizes[i]);
+                return ret;
+            }
             localOptions.groupMap[p2pInfo].push_back(i);
-        } else {
-            remoteOptions.groupMap[p2pInfo].push_back(i);
         }
     }
     TP_TRACE_END(TP_HYBM_BATCH_BUILD_GROUP_MAP, BM_OK);

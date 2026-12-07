@@ -210,6 +210,22 @@ public:
         return true;
     }
 
+    // 批量地址判定时一次性取窗口参数，配合调用方缓存上一个命中窗口，避免逐条做除法。
+    uint64_t GetGvaBase() const noexcept
+    {
+        return reinterpret_cast<uint64_t>(globalVirtualAddress_);
+    }
+
+    uint64_t GetGvaWindowSize() const noexcept
+    {
+        return options_.maxSize;
+    }
+
+    uint64_t GetGvaTotalSize() const noexcept
+    {
+        return options_.maxSize * options_.rankCnt;
+    }
+
     void SetReserveAddress(uint64_t address)
     {
         requestedAddress_ = address;

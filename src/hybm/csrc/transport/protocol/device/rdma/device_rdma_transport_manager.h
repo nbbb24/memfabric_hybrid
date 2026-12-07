@@ -55,6 +55,11 @@ public:
     Result RegisterMemoryRegion(const TransportMemoryRegion &mr) override;
     Result UnregisterMemoryRegion(uint64_t addr) override;
     bool QueryHasRegistered(uint64_t addr, uint64_t size) override;
+    bool QueryRegisteredRange(uint64_t addr, uint64_t size, uint64_t &mrBegin, uint64_t &mrEnd) override;
+    bool SupportsRegisteredRange() const noexcept override
+    {
+        return true;
+    }
     Result QueryMemoryKey(uint64_t addr, TransportMemoryKey &key) override;
     void UpdateMemoryKey(TransportMemoryKey &key, void *addr) override;
     Result Prepare(const HybmTransPrepareOptions &options) override;

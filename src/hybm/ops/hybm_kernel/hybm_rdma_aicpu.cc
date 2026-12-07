@@ -98,7 +98,7 @@ using IbvExpPostSend = int (*)(struct ibv_qp *, struct ibv_send_wr *, struct ibv
 constexpr int32_t ROCE_ENOMEM = -12;
 constexpr uint32_t SQ_FULL_MAX_RETRY = 100000U;
 constexpr uint64_t MID_RING_BYTES = 8ULL * 1024ULL * 1024ULL;
-constexpr uint32_t MID_RING_WQE_COUNT = 512U;
+constexpr uint32_t MID_RING_WQE_COUNT = HYBM_RDMA_AICPU_SIGNAL_INTERVAL;
 
 using HalSqCqConfig = int (*)(uint32_t devId, HybmHalSqCqConfigInfo *info);
 using HalSqCqQuery = int (*)(uint32_t devId, HybmHalSqCqQueryInfo *info);
@@ -606,12 +606,11 @@ int32_t PostDataWqes(const RdmaAicpuParam &param, const WqeCtx &ctx, uint32_t to
         GetWqeSeg(param, i, seg);
 
         WrExpRsp rsp{};
-        uint32_t sendFlags = IBV_SEND_SIGNALED;
-        if ((param.flags & HYBM_RDMA_SPARSE_FLAG) != 0U) {
-            const bool completeBatch =
-                (ring.posted + 1U) % MID_RING_WQE_COUNT == 0U || (!finalBatch && i + 1U == total);
-            sendFlags = completeBatch ? IBV_SEND_SIGNALED | IBV_SEND_FENCE : 0U;
-        }
+        // 每 512 条 WQE 或本批最后一条 signal；notify 的 FENCE 依赖前一条 WQE 已 signal。
+        const bool sparse = (param.flags & HYBM_RDMA_SPARSE_FLAG) != 0U;
+        const bool completeBatch = (ring.posted + 1U) % MID_RING_WQE_COUNT == 0U ||
+                                   (sparse ? (!finalBatch && i + 1U == total) : (i + 1U == total));
+        uint32_t sendFlags = completeBatch ? IBV_SEND_SIGNALED | IBV_SEND_FENCE : 0U;
         if (fenceFirst && i == 0U) {
             sendFlags |= IBV_SEND_FENCE;
         }
