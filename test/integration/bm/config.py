@@ -56,6 +56,13 @@ HBM_POOL = {
     "local_hbm_size": GIB,
     "max_hbm_size": GIB,
 }
+MIX_POOL = {
+    "pool": "hbm",
+    "local_dram_size": GIB,
+    "max_dram_size": TIB,
+    "local_hbm_size": GIB,
+    "max_hbm_size": 10 * GIB,
+}
 
 
 def validate_config(config):

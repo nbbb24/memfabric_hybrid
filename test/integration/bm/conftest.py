@@ -25,6 +25,7 @@ from config import (
     COMMON,
     DRAM_POOL,
     HBM_POOL,
+    MIX_POOL,
     PROTOCOL_DATA_OP_TYPE,
     skip_reason,
     validate_config,
@@ -252,3 +253,8 @@ def dram_pool(request, bm_run):
 @pytest.fixture
 def hbm_pool(request, bm_run):
     return _get_pool(request, bm_run, HBM_POOL)
+
+
+@pytest.fixture
+def mix_pool(request, bm_run):
+    return _get_pool(request, bm_run, MIX_POOL)

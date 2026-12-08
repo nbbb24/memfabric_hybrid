@@ -7,8 +7,7 @@
 - `bm_runtime.py` 管理延迟启动的双 worker BM 池。切换池类型前释放上一组 worker，运行结束或首次失败时释放当前 worker。
 - `helpers.py` 提供 buffer 分配、注册清理、数据生成和校验。
 - [`../ascend_devices.py`](../ascend_devices.py) 负责设备映射和选卡，BM 与 Trans 共用。
-- `copy_data_batch/` 每个文件一个 pytest class。class 实现 `setup(ctx)`、`run(ctx)` 和 `teardown(ctx)`。
-- `copy_data/` 每个文件一个 pytest class。class 实现 `setup(ctx)`、`run(ctx)` 和 `teardown(ctx)`。
+- `copy_data_batch/、copy_data/ 和 extend/`每个文件一个 pytest class。class 实现 `setup(ctx)`、`run(ctx)` 和 `teardown(ctx)`。
 
 ## 运行
 
@@ -19,10 +18,9 @@
 pytest test/integration/bm -v -s
 ```
 
-单独运行 GH2L 用例：
+单独运行 GH2L 批量拷贝用例：
 
 ```bash
-pytest test/integration/bm/copy_data/test_copy_data_001.py -v -s
 pytest test/integration/bm/copy_data_batch/test_copy_data_batch_001.py -v -s
 ```
 
@@ -41,5 +39,4 @@ pytest test/integration/bm -v -s --bm-protocol device_rdma \
 
 在对应目录中新增测试文件，并在普通 pytest `Test...` class 中实现 `setup(ctx)`、`run(ctx)` 和
 `teardown(ctx)`。DRAM 用例调用 `dram_pool.run(type(self))`，纯 HBM 用例调用 `hbm_pool.run(type(self))`。
-每个 class 的 setup、run 和 teardown 会在各自 worker 中执行。场景目录保留 `__init__.py`，
-以区分不同场景下的同名测试模块。
+每个 class 的 setup、run 和 teardown 会在各自 worker 中执行。

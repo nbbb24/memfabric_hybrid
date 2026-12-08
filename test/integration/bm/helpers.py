@@ -85,6 +85,11 @@ def unregister_buffers(ctx, registered):
     return retained, errors
 
 
+def va_to_buffer(ctx, va, block_bytes):
+    memory = (ctypes.c_ubyte * block_bytes).from_address(va)
+    return ctx.torch.frombuffer(memory, dtype=ctx.torch.uint8)
+
+
 def make_host_buffers(ctx, count, block_bytes):
     assert ctx.handle.local_mem_size(ctx.bm.BmMemType.HOST) >= count * block_bytes, "Owner HOST pool is too small"
     gva = ctx.handle.peer_rank_ptr(ctx.rank, ctx.bm.BmMemType.HOST)
@@ -94,8 +99,7 @@ def make_host_buffers(ctx, count, block_bytes):
         ctx.step(f"owner gva_to_va LOCAL_HOST block={block}")
         va = ctx.handle.gva_to_va(gva + block * block_bytes, ctx.bm.BmMemType.LOCAL_HOST)
         assert va != 0, f"Owner LOCAL_HOST mapping failed, block={block}"
-        memory = (ctypes.c_ubyte * block_bytes).from_address(va)
-        buffers.append(ctx.torch.frombuffer(memory, dtype=ctx.torch.uint8))
+        buffers.append(va_to_buffer(ctx, va, block_bytes))
     return buffers
 
 
