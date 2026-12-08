@@ -38,9 +38,7 @@ xpu_type = os.getenv("XPU_TYPE", "NPU")
 
 if xpu_type not in ("NPU", "NONE", "GPU"):
     raise ValueError("XPU_TYPE must be exactly NPU, NONE, or GPU")
-if xpu_type == "NONE":
-    current_version += "+cpu"
-elif xpu_type == "GPU":
+if xpu_type == "GPU":
     current_version += "+gpu"
 
 
@@ -212,7 +210,7 @@ pkgs = find_namespace_packages()
 print(pkgs)
 
 setup(
-    name="memfabric_hybrid",
+    name="memfabric_hybrid_cpu" if xpu_type == "NONE" else "memfabric_hybrid",
     version=current_version,
     author="",
     author_email="",

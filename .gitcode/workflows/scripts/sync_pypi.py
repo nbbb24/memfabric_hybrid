@@ -25,7 +25,7 @@ from urllib.parse import quote, urlsplit
 
 PUBLIC = "https://ascend.devcloud.huaweicloud.com/pypi/"
 DEFAULT_ROOT = Path(__file__).resolve().parents[3] / "BeiMing_output"
-COMPONENTS = ("memcache-hybrid", "memfabric-hybrid")
+COMPONENTS = ("memcache-hybrid", "memfabric-hybrid", "memfabric-hybrid-cpu")
 MANAGEMENT_URL_ENV = "ASCEND_DEVCLOUD_PYPI_MANAGEMENT_URL"
 USER_ENV = "ASCEND_DEVCLOUD_PYPI_USERNAME"
 PASSWORD_ENV = "ASCEND_DEVCLOUD_PYPI_PASSWORD"

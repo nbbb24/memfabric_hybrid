@@ -11,6 +11,7 @@ on:
         type: string
 
 env:
+  NIGHTLY_EVENT_NAME: ${{ atomgit.event_name }}
   RELEASE_ALLOWED_ACTORS: ',${{ vars.RELEASE_ALLOWED_ACTORS }},'
   RELEASE_ACTOR: ',${{ atomgit.actor }},'
   AK_ASCEND: ${{ secrets.AK_ASCEND }}
@@ -34,9 +35,6 @@ stages:
         steps:
           - name: 源码准备
             uses: checkout
-            with:
-              ref: ${{ atomgit.ref }}
-              submodules: recursive
 
           - name: 设置补包日期
             if: ${{ atomgit.event_name == 'Manual' }}
@@ -67,52 +65,23 @@ stages:
               wget --no-verbose https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/cff6dec5-acc3-415b-9957-5d4effd59669.crl
               mv cff6dec5-acc3-415b-9957-5d4effd59669.crl MF-CRL.crl
 
-              # 创建构建输出目录
-              mkdir -p ${WORKSPACE}/BeiMing_output
-
-              build_date_args=()
-              if [ "${{ atomgit.event_name }}" = "Manual" ]; then
-                build_date_args=(--build_date "${NIGHTLY_BUILD_DATE:?manual build date is missing}")
-              fi
-
-              # 支持 Python 3.10 ~ 3.13 多版本 wheel 构建
-              python_multi_versions=("cp310-cp310" "cp311-cp311" "cp312-cp312" "cp313-cp313")
-
-              for item_version in "${python_multi_versions[@]}"; do
-                (
-                  # 设置当前构建的 Python 环境
-                  export PYTHON_HOME=/opt/python/${item_version}
-                  export PATH=/opt/python/${item_version}/bin:/usr/bin:$PATH
-
-                  # 升级构建工具链
-                  pip3 install --upgrade pip
-                  pip3 install --upgrade setuptools wheel
-                  pip3 install pybind11==3.0.1   # 固定版本确保 ABI 兼容
-                  pip3 install auditwheel --force-reinstall
-
-                  # 验证 Python 环境
-                  python3 --version
-                  which pip3
-
-                  # 执行构建脚本
-                  cd ${WORKSPACE}/
-                  bash script/build_and_pack_run.sh \
-                    --build_test ON \
-                    --build_hcom ON \
-                    --build_etcd_backend ON \
-                    --build_python_whl_type daily \
-                    "${build_date_args[@]}"
-
-                  # 收集所有 wheel 包到输出目录
-                  find output/ -name "*.whl" | xargs -i cp -rf {} ${WORKSPACE}/BeiMing_output/
-                )
-              done
+              cd "${WORKSPACE}"
+              bash .gitcode/workflows/scripts/build_nightly_wheels.sh
 
           - name: 上传软件包到临时目录
             uses: upload-artifact
             with:
               name: memfabric-smoke-pkg-arm
-              path: ./BeiMing_output/*
+              path: ./BeiMing_output/memfabric_hybrid-*.whl
+              overwrite: true
+              if-no-files-found: error
+              retention-days: 1
+
+          - name: 上传 CPU wheel 到临时目录
+            uses: upload-artifact
+            with:
+              name: memfabric-cpu-pkg-arm
+              path: ./BeiMing_output/memfabric_hybrid_cpu-*.whl
               overwrite: true
               if-no-files-found: error
               retention-days: 1
@@ -126,9 +95,6 @@ stages:
         steps:
           - name: 源码准备
             uses: checkout
-            with:
-              ref: ${{ atomgit.ref }}
-              submodules: recursive
 
           - name: 设置补包日期
             if: ${{ atomgit.event_name == 'Manual' }}
@@ -159,52 +125,23 @@ stages:
               wget --no-verbose https://ascend-ci.obs.cn-north-4.myhuaweicloud.com/cff6dec5-acc3-415b-9957-5d4effd59669.crl
               mv cff6dec5-acc3-415b-9957-5d4effd59669.crl MF-CRL.crl
 
-              # 创建构建输出目录
-              mkdir -p ${WORKSPACE}/BeiMing_output
-
-              build_date_args=()
-              if [ "${{ atomgit.event_name }}" = "Manual" ]; then
-                build_date_args=(--build_date "${NIGHTLY_BUILD_DATE:?manual build date is missing}")
-              fi
-
-              # 支持 Python 3.10 ~ 3.13 多版本 wheel 构建
-              python_multi_versions=("cp310-cp310" "cp311-cp311" "cp312-cp312" "cp313-cp313")
-
-              for item_version in "${python_multi_versions[@]}"; do
-                (
-                  # 设置当前构建的 Python 环境
-                  export PYTHON_HOME=/opt/python/${item_version}
-                  export PATH=/opt/python/${item_version}/bin:/usr/bin:$PATH
-
-                  # 升级构建工具链
-                  pip3 install --upgrade pip
-                  pip3 install --upgrade setuptools wheel
-                  pip3 install pybind11==3.0.1   # 固定版本确保 ABI 兼容
-                  pip3 install auditwheel --force-reinstall
-
-                  # 验证 Python 环境
-                  python3 --version
-                  which pip3
-
-                  # 执行构建脚本
-                  cd ${WORKSPACE}/
-                  bash script/build_and_pack_run.sh \
-                    --build_test ON \
-                    --build_hcom ON \
-                    --build_etcd_backend ON \
-                    --build_python_whl_type daily \
-                    "${build_date_args[@]}"
-
-                  # 收集所有 wheel 包到输出目录
-                  find output/ -name "*.whl" | xargs -i cp -rf {} ${WORKSPACE}/BeiMing_output/
-                )
-              done
+              cd "${WORKSPACE}"
+              bash .gitcode/workflows/scripts/build_nightly_wheels.sh
 
           - name: 上传软件包到临时目录
             uses: upload-artifact
             with:
               name: memfabric-smoke-pkg-x86
-              path: ./BeiMing_output/*
+              path: ./BeiMing_output/memfabric_hybrid-*.whl
+              overwrite: true
+              if-no-files-found: error
+              retention-days: 1
+
+          - name: 上传 CPU wheel 到临时目录
+            uses: upload-artifact
+            with:
+              name: memfabric-cpu-pkg-x86
+              path: ./BeiMing_output/memfabric_hybrid_cpu-*.whl
               overwrite: true
               if-no-files-found: error
               retention-days: 1
@@ -230,15 +167,18 @@ stages:
         steps:
           - name: 源码准备
             uses: checkout
-            with:
-              ref: ${{ atomgit.ref }}
-              submodules: recursive
 
           - name: 下载临时目录arm软件包
             uses: download-artifact
             with:
               name: memfabric-smoke-pkg-arm
-              path: ./BeiMing_output
+              path: ./BeiMing_output/memfabric-hybrid
+
+          - name: 下载 CPU wheel
+            uses: download-artifact
+            with:
+              name: memfabric-cpu-pkg-arm
+              path: ./BeiMing_output/memfabric-hybrid-cpu
 
           - name: 软件包归档
             run: |
@@ -253,20 +193,26 @@ stages:
               # 配置 OBS 凭据
               obsutil config -i=${AK_ASCEND} -k=${SK_ASCEND} -e=obs.cn-southwest-2.myhuaweicloud.com
 
-              # 上传构建产物到 OBS
-              obsutil cp -r -f ${WORKSPACE}/BeiMing_output \
-                obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/memfabric-hybrid/ -flat
+              for component in memfabric-hybrid memfabric-hybrid-cpu; do
+                obsutil cp -r -f "${WORKSPACE}/BeiMing_output/${component}" \
+                  "obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/${component}/" -flat
+              done
 
               obsutil config -i=${AK_MIRRORS} -k=${SK_MIRRORS} -e=obs.cn-north-4.myhuaweicloud.com
-              obsutil cp -r -f ${WORKSPACE}/BeiMing_output \
-                obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/memfabric-hybrid/ -flat
+              for component in memfabric-hybrid memfabric-hybrid-cpu; do
+                obsutil cp -r -f "${WORKSPACE}/BeiMing_output/${component}" \
+                  "obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/${component}/" -flat
+              done
 
           - name: 同步 wheel 到 Ascend PyPI
             run: |
-              /opt/python/cp310-cp310/bin/python3 "${WORKSPACE}/.gitcode/workflows/scripts/sync_pypi.py" \
-                --component memfabric-hybrid \
-                --version "$(tr -d '[:space:]' < "${WORKSPACE}/VERSION")" \
-                --nightly --apply
+              set -e
+              version=$(tr -d '[:space:]' < "${WORKSPACE}/VERSION")
+              for component in memfabric-hybrid memfabric-hybrid-cpu; do
+                /opt/python/cp310-cp310/bin/python3 "${WORKSPACE}/.gitcode/workflows/scripts/sync_pypi.py" \
+                  --root "${WORKSPACE}/BeiMing_output/${component}" \
+                  --component "${component}" --version "${version}" --nightly --apply
+              done
 
       JOB_memfabric_archive_x86:
         name: JOB_memfabric_archive_x86
@@ -277,15 +223,18 @@ stages:
         steps:
           - name: 源码准备
             uses: checkout
-            with:
-              ref: ${{ atomgit.ref }}
-              submodules: recursive
 
           - name: 下载临时目录x86软件包
             uses: download-artifact
             with:
               name: memfabric-smoke-pkg-x86
-              path: ./BeiMing_output
+              path: ./BeiMing_output/memfabric-hybrid
+
+          - name: 下载 CPU wheel
+            uses: download-artifact
+            with:
+              name: memfabric-cpu-pkg-x86
+              path: ./BeiMing_output/memfabric-hybrid-cpu
 
           - name: 软件包归档
             run: |
@@ -300,17 +249,23 @@ stages:
               # 配置 OBS 凭据
               obsutil config -i=${AK_ASCEND} -k=${SK_ASCEND} -e=obs.cn-southwest-2.myhuaweicloud.com
 
-              # 上传构建产物到 OBS
-              obsutil cp -r -f ${WORKSPACE}/BeiMing_output \
-                obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/memfabric-hybrid/ -flat
+              for component in memfabric-hybrid memfabric-hybrid-cpu; do
+                obsutil cp -r -f "${WORKSPACE}/BeiMing_output/${component}" \
+                  "obs://ascend-ci-artifacts-staging/pypi/packages/ascend/repos/pypi/nightly/${component}/" -flat
+              done
 
               obsutil config -i=${AK_MIRRORS} -k=${SK_MIRRORS} -e=obs.cn-north-4.myhuaweicloud.com
-              obsutil cp -r -f ${WORKSPACE}/BeiMing_output \
-                obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/memfabric-hybrid/ -flat
+              for component in memfabric-hybrid memfabric-hybrid-cpu; do
+                obsutil cp -r -f "${WORKSPACE}/BeiMing_output/${component}" \
+                  "obs://ascend-artifcat-packages/pypi/packages/ascend/repos/pypi/nightly/${component}/" -flat
+              done
 
           - name: 同步 wheel 到 Ascend PyPI
             run: |
-              /opt/python/cp310-cp310/bin/python3 "${WORKSPACE}/.gitcode/workflows/scripts/sync_pypi.py" \
-                --component memfabric-hybrid \
-                --version "$(tr -d '[:space:]' < "${WORKSPACE}/VERSION")" \
-                --nightly --apply
+              set -e
+              version=$(tr -d '[:space:]' < "${WORKSPACE}/VERSION")
+              for component in memfabric-hybrid memfabric-hybrid-cpu; do
+                /opt/python/cp310-cp310/bin/python3 "${WORKSPACE}/.gitcode/workflows/scripts/sync_pypi.py" \
+                  --root "${WORKSPACE}/BeiMing_output/${component}" \
+                  --component "${component}" --version "${version}" --nightly --apply
+              done

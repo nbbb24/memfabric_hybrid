@@ -471,7 +471,7 @@ do
     fi
 
     cd "${PROJ_DIR}/src/smem/python/memfabric_hybrid"
-    rm -rf build memfabric_hybrid.egg-info
+    rm -rf build memfabric_hybrid.egg-info memfabric_hybrid_cpu.egg-info
     if check_contains_path "${PROJ_DIR}/src/smem/python/memfabric_hybrid/memfabric_hybrid/lib"; then
         echo "========= not contain add to LD_LIBRARY_PATH ============"
         export LD_LIBRARY_PATH="${PROJ_DIR}/src/smem/python/memfabric_hybrid/memfabric_hybrid/lib":$LD_LIBRARY_PATH # fix `auditwheel repair` failed

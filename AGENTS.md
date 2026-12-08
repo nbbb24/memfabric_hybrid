@@ -132,7 +132,8 @@ Result LoadThing(const Input &input, Thing &thing)
 
 - **前置依赖**：CMake ≥3.12（推荐 3.20+），GCC ≥11.4，GLIBC ≥2.28，Ninja/Make 4.3+，Python ≥3.8，pybind11 ≥2.10.3。
 - **可选依赖**：libibverbs-dev（HCOM RDMA）、Go（etcd 后端）、auditwheel（Python wheel）。
-- **Python wheel 构建**：需设置 `MEMFABRIC_VERSION`；`XPU_TYPE` 追加 cpu/gpu 标签；`IS_MANYLINUX` 控制平台标签。
+- **Python wheel 构建**：需设置 `MEMFABRIC_VERSION`。`XPU_TYPE=NONE` 使用发行名 `memfabric_hybrid_cpu`，
+  `XPU_TYPE=GPU` 追加版本后缀 `+gpu`。`IS_MANYLINUX` 控制平台标签。
 - **忽略生成产物**：`build/`、`output/`、`compile_commands.json`、`wheels/`、shared libs — 这些是构建产物，非源码。
 
 ## 许可证
