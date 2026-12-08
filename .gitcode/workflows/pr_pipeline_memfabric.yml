@@ -153,6 +153,34 @@ stages :
               cat output.md
               grep -q "^✅" output.md
 
+      function_complexity:
+        name: Lizard
+        if: ${{ atomgit.event_name == 'MR' || atomgit.event_name == 'pull_request' }}
+        runs-on: [ self-hosted, default, x86, cpu=2 ]
+        container:
+          image: swr.cn-north-4.myhuaweicloud.com/memfabric-hybrid/memfabric-hybrid_x86:multi_python_v2
+        steps:
+          - name: Checkout Repository
+            uses: checkout
+            with:
+              fetch-depth: 0
+
+          - name: Use bundled Python
+            run: echo "/opt/python/cp311-cp311/bin" >> "$ATOMGIT_PATH"
+
+          - name: Install Lizard
+            run: python3 -m pip install --index-url "$PIP_INDEX_URL" lizard==1.26.1
+
+          - name: Run Lizard
+            env:
+              PR_BASE_REF: ${{ atomgit.event.pull_request.base.ref }}
+              PR_BASE_SHA: ${{ atomgit.event.pull_request.base.sha }}
+            run: |
+              if ! git cat-file -e "${PR_BASE_SHA:?}^{commit}" 2>/dev/null; then
+                git fetch --no-tags origin "refs/heads/${PR_BASE_REF:?}"
+              fi
+              python3 .gitcode/workflows/scripts/lizard_pr.py "$PR_BASE_SHA" HEAD
+
 # ---------- Stage 2: 构建 ----------
   stage_2:
     name: Build
