@@ -11,6 +11,7 @@
 */
 #include "host_hcom_transport_manager.h"
 
+#include <cstring>
 #include <fstream>
 #include <iostream>
 #include <string>
@@ -21,6 +22,7 @@
 #include "hybm_logger.h"
 #include "mf_env_define.h"
 #include "mf_env_util.h"
+#include "mf_net.h"
 #include "host_hcom_common.h"
 #include "host_hcom_helper.h"
 #include "mf_tls_util.h"
@@ -154,63 +156,19 @@ Result HcomTransportManager::OpenDevice(const TransportOptions &options)
     }
     runtimeConfig_ = LoadHcomRuntimeConfig();
     DlHcomApi::SetExternalLogger(HcomExternalLoggerAdapter);
-    Service_Options opt{};
-    opt.workerGroupMode = C_SERVICE_BUSY_POLLING;
-    opt.maxSendRecvDataSize = runtimeConfig_.recvDataSize;
-    opt.workerThreadPriority = HCOM_THREAD_PRIORITY;
-    enumProtocolType_ = HostHcomHelper::HybmDopTransHcomProtocol(options.protocol, options.nic);
-    ret = DlHcomApi::ServiceCreate(enumProtocolType_, serviceName_.c_str(), opt, &rpcService_);
-    if (ret != 0) {
-        BM_LOG_ERROR("Failed to create hcom service, nic: " << options.nic << " type: " << enumProtocolType_
-                                                            << " ret: " << ret);
-        ReleaseSlot();
-        return BM_DL_FUNCTION_FAILED;
-    }
-    BM_LOG_TRACE("Create hcom service successful, nic: " << options.nic << " type: " << enumProtocolType_
-                                                         << " name: " << serviceName_);
-    DlHcomApi::ServiceSetHeartBeatOptions(rpcService_, 10, 3, 5); /* idle 10s, probe 3*5s, total ~25s */
     tlsConfig_ = options.tlsOption;
-    DlHcomApi::ServiceSetTlsOptions(rpcService_, options.tlsOption.tlsEnable, C_SERVICE_TLS_1_3, C_SERVICE_AES_GCM_256,
-                                    GetCertCallBack, GetPrivateKeyCallBack, GetCACallBack);
-    DlHcomApi::SetUbsModeFunc(rpcService_, UbsHcomServiceUbcMode::C_SERVICE_HIGHBANDWIDTH);
-    DlHcomApi::ServiceRegisterChannelBrokerHandler(rpcService_, EndPointBrokenTramps()[slot_], C_CHANNEL_RECONNECT,
-                                                   slot_);
-    DlHcomApi::ServiceRegisterHandler(rpcService_, C_SERVICE_REQUEST_RECEIVED, TransportRpcHcomRequestReceived, slot_);
-    DlHcomApi::ServiceRegisterHandler(rpcService_, C_SERVICE_REQUEST_POSTED, TransportRpcHcomRequestPosted, slot_);
-    DlHcomApi::ServiceRegisterHandler(rpcService_, C_SERVICE_READWRITE_DONE, TransportRpcHcomOneSideDone, slot_);
-
-    if (enumProtocolType_ != Service_Type::C_SERVICE_UBC) {
-        std::string ipMask = localIp_ + "/32";
-        DlHcomApi::ServiceSetDeviceIpMask(rpcService_, ipMask.c_str());
-    }
-
+    enumProtocolType_ = HostHcomHelper::HybmDopTransHcomProtocol(options.protocol, options.nic);
     ret = reconnect_.Start([this](uint32_t rankId, const std::string &nic) { return ConnectHcomChannel(rankId, nic); });
     if (ret != BM_OK) {
         BM_LOG_ERROR("start reconnect service failed: " << ret);
-        DlHcomApi::ServiceDestroy(rpcService_, serviceName_.c_str());
-        rpcService_ = 0;
         ReleaseSlot();
         return ret;
     }
-
-    SetHcomServiceConfig(rpcService_);
-    ret = BindServiceWithPortRetry();
+    ret = StartHcomServiceWithPortRetry();
     if (ret != BM_OK) {
-        DlHcomApi::ServiceDestroy(rpcService_, serviceName_.c_str());
         reconnect_.Stop();
-        rpcService_ = 0;
         ReleaseSlot();
         return ret;
-    }
-    ret = DlHcomApi::ServiceStart(rpcService_);
-    if (ret != 0) {
-        BM_LOG_ERROR("Failed to start hcom service, nic: " << localNic_ << " type: " << enumProtocolType_
-                                                           << " ret: " << ret);
-        DlHcomApi::ServiceDestroy(rpcService_, serviceName_.c_str());
-        reconnect_.Stop();
-        rpcService_ = 0;
-        ReleaseSlot();
-        return BM_DL_FUNCTION_FAILED;
     }
     bmOptype_ = static_cast<hybm_data_op_type>(options.protocol);
     rankId_ = options.rankId;
@@ -1011,10 +969,16 @@ Result HcomTransportManager::CheckTransportOptions(const TransportOptions &optio
         BM_LOG_ERROR("Failed to check nic, nic: " << options.nic << " ret: " << ret);
         return ret;
     }
-    // The auto port is basePort + rank index, so the base port must leave room for every rank below rankCount.
+    // The auto port is basePort + rank index: leave room for every rank below rankCount plus the retry increments.
     constexpr uint32_t CONST_MAX_PORT = std::numeric_limits<uint16_t>::max();
-    if (options.rankCount == 0 || options.rankCount - 1 > CONST_MAX_PORT - basePort) {
-        BM_LOG_ERROR("base port " << basePort << " leaves no room for " << options.rankCount << " rank ports");
+    if (options.rankCount == 0) {
+        BM_LOG_ERROR("invalid rankCount 0, base port: " << basePort << " nic: " << options.nic);
+        return BM_INVALID_PARAM;
+    }
+    const uint32_t maxPortOffset = (options.rankCount - 1U) + (OOB_PORT_ATTEMPTS - 1U);
+    if (maxPortOffset > CONST_MAX_PORT - basePort) {
+        BM_LOG_ERROR("base port " << basePort << " leaves no room for " << options.rankCount
+                                  << " rank ports and the port retry window, nic: " << options.nic);
         return BM_INVALID_PARAM;
     }
     hcomAutoPort_ = basePort + options.rankId;
@@ -1024,23 +988,101 @@ Result HcomTransportManager::CheckTransportOptions(const TransportOptions &optio
     return BM_OK;
 }
 
-Result HcomTransportManager::BindServiceWithPortRetry()
+Result HcomTransportManager::CreateAndBindHcomServiceOnPort()
 {
-    // The port may be occupied by another instance or process on the same host; on bind failure retry with a
-    // small port increment.
-    constexpr uint32_t MAX_BIND_ATTEMPTS = 8;
-    for (uint32_t attempt = 0; attempt < MAX_BIND_ATTEMPTS; ++attempt) {
-        localNic_ = nicProtocol_ + localIp_ + ":" + std::to_string(hcomAutoPort_ + attempt);
-        auto ret = DlHcomApi::ServiceBind(rpcService_, localNic_.c_str(), NewEndPointTramps()[slot_]);
-        if (ret == 0) {
-            if (attempt != 0) {
-                BM_LOG_WARN("ServiceBind succeeded with offset port, nic: " << localNic_ << " attempt: " << attempt);
+    Service_Options opt{};
+    opt.workerGroupMode = C_SERVICE_BUSY_POLLING;
+    opt.maxSendRecvDataSize = runtimeConfig_.recvDataSize;
+    opt.workerThreadPriority = HCOM_THREAD_PRIORITY;
+    auto ret = DlHcomApi::ServiceCreate(enumProtocolType_, serviceName_.c_str(), opt, &rpcService_);
+    if (ret != 0) {
+        rpcService_ = 0;
+        BM_LOG_ERROR("Failed to create hcom service, nic: " << localNic_ << " type: " << enumProtocolType_
+                                                            << " ret: " << ret);
+        return BM_DL_FUNCTION_FAILED;
+    }
+    BM_LOG_TRACE("Create hcom service successful, nic: " << localNic_ << " type: " << enumProtocolType_
+                                                         << " name: " << serviceName_);
+    DlHcomApi::ServiceSetHeartBeatOptions(rpcService_, 10, 3, 5); /* idle 10s, probe 3*5s, total ~25s */
+    DlHcomApi::ServiceSetTlsOptions(rpcService_, tlsConfig_.tlsEnable, C_SERVICE_TLS_1_3, C_SERVICE_AES_GCM_256,
+                                    GetCertCallBack, GetPrivateKeyCallBack, GetCACallBack);
+    DlHcomApi::SetUbsModeFunc(rpcService_, UbsHcomServiceUbcMode::C_SERVICE_HIGHBANDWIDTH);
+    DlHcomApi::ServiceRegisterChannelBrokerHandler(rpcService_, EndPointBrokenTramps()[slot_], C_CHANNEL_RECONNECT,
+                                                   slot_);
+    DlHcomApi::ServiceRegisterHandler(rpcService_, C_SERVICE_REQUEST_RECEIVED, TransportRpcHcomRequestReceived, slot_);
+    DlHcomApi::ServiceRegisterHandler(rpcService_, C_SERVICE_REQUEST_POSTED, TransportRpcHcomRequestPosted, slot_);
+    DlHcomApi::ServiceRegisterHandler(rpcService_, C_SERVICE_READWRITE_DONE, TransportRpcHcomOneSideDone, slot_);
+    if (enumProtocolType_ != Service_Type::C_SERVICE_UBC) {
+        std::string ipMask = localIp_ + "/32";
+        DlHcomApi::ServiceSetDeviceIpMask(rpcService_, ipMask.c_str());
+    }
+
+    SetHcomServiceConfig(rpcService_);
+    ret = DlHcomApi::ServiceBind(rpcService_, localNic_.c_str(), NewEndPointTramps()[slot_]);
+    if (ret != 0) {
+        BM_LOG_WARN("Failed to bind hcom service, nic: " << localNic_ << " ret: " << ret);
+        DlHcomApi::ServiceDestroy(rpcService_, serviceName_.c_str());
+        rpcService_ = 0;
+        return BM_DL_FUNCTION_FAILED;
+    }
+    return BM_OK;
+}
+
+Result HcomTransportManager::StartHcomServiceWithPortRetry()
+{
+    // ubc listens on a jetty id instead of a TCP socket, so only the tcp-based services can be probed.
+    const bool needsTcpPortProbe = (enumProtocolType_ != Service_Type::C_SERVICE_UBC);
+    bool attempted = false;
+    int lastRet = 0;
+    for (uint32_t attempt = 0; attempt < OOB_PORT_ATTEMPTS; ++attempt) {
+        const uint32_t port = hcomAutoPort_ + attempt;
+        if (needsTcpPortProbe) {
+            int probeErrno = 0;
+            const auto probe = mf::ProbeTcpPort(localIp_, static_cast<uint16_t>(port), probeErrno);
+            if (probe == mf::TcpPortProbe::IN_USE) {
+                BM_LOG_INFO("OOB port is occupied, try next one. nic: " << nicProtocol_ << localIp_ << ":" << port
+                                                                        << " attempt: " << attempt);
+                continue;
+            }
+            if (probe == mf::TcpPortProbe::UNAVAILABLE) {
+                BM_LOG_ERROR("OOB (out-of-band) port unavailable, nic: "
+                             << nicProtocol_ << localIp_ << ":" << port << " attempt: " << attempt
+                             << " errno: " << probeErrno << " (" << std::strerror(probeErrno)
+                             << "), the nic address is not bindable here");
+                return BM_DL_FUNCTION_FAILED;
+            }
+        }
+        localNic_ = nicProtocol_ + localIp_ + ":" + std::to_string(port);
+        attempted = true;
+        int ret = CreateAndBindHcomServiceOnPort();
+        if (ret == BM_OK) {
+            ret = DlHcomApi::ServiceStart(rpcService_);
+        }
+        if (ret == BM_OK) {
+            if (attempt != 0U) {
+                BM_LOG_WARN("hcom service started with offset OOB port, nic: " << localNic_ << " attempt: " << attempt);
             }
             return BM_OK;
         }
-        BM_LOG_WARN("ServiceBind failed, nic: " << localNic_ << " ret: " << ret << " attempt: " << attempt);
+        lastRet = ret;
+        BM_LOG_WARN("Failed to create/bind/start hcom service, nic: " << localNic_ << " ret: " << ret
+                                                                      << " attempt: " << attempt);
+        if (rpcService_ != 0) {
+            DlHcomApi::ServiceDestroy(rpcService_, serviceName_.c_str());
+            rpcService_ = 0;
+        }
     }
-    BM_LOG_ERROR("Failed to bind hcom service after retries, base port: " << hcomAutoPort_);
+    if (!attempted) {
+        BM_LOG_ERROR("All " << OOB_PORT_ATTEMPTS
+                            << " candidate OOB (out-of-band) ports are in use, base port: " << hcomAutoPort_
+                            << " ip: " << localIp_ << ", check the ports held by other processes on the same host");
+        return BM_DL_FUNCTION_FAILED;
+    }
+    BM_LOG_ERROR("Failed to start hcom service on all "
+                 << OOB_PORT_ATTEMPTS << " candidate ports, last nic: " << localNic_ << " base port: " << hcomAutoPort_
+                 << " ip: " << localIp_ << " ret: " << lastRet
+                 << ", ret 124 means the port was taken by another process, "
+                    "otherwise check the hcom log for a driver/service error");
     return BM_DL_FUNCTION_FAILED;
 }
 

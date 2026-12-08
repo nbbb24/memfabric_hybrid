@@ -204,6 +204,7 @@ engine_b.initialize(store_url, "192.168.1.1:50052", "Decode", 1, ...)
 ```
 
 1. SGLang 中，不同进程（如 Prefill 和 Decode）通过 `--disaggregation-bootstrap-port` 参数区分各自的 bootstrap 端口。TransferEngine 的 RPC 端口由 `session_id` 控制，两者独立。
+2. `host_rdma` 的 HCOM 带外（OOB）监听端口由 MemFabric 按 `base port + rank` 派生，与 `session_id` 端口无关；同机多进程（如 `--tp-size 2` 的 2 个 scheduler 进程）抢到同一端口时，MemFabric 会自动顺延到下一个可用端口，并通过日志 `hcom service started with offset OOB port` 与实体交换信息告知对端，无需为每个进程单独配置端口。日志中的 nic 即实际监听地址。
 
 ### 常见问题
 
@@ -602,7 +603,7 @@ export SGLANG_LOG=debug
 |------|------|
 | `ASCEND_MF_STORE_URL` | MemFabric Config Store 地址，格式 `tcp://ip:port` |
 | `ASCEND_MF_TRANSFER_PROTOCOL` | 传输协议，可选 `sdma` / `host_rdma` / `device_rdma` |
-| `ASCEND_MF_HCOM_URL` | HCOM URL（device_rdma 协议使用） |
+| `ASCEND_MF_HCOM_URL` | HCOM 带外地址，格式 `tcp://<RoCE IP>:<base port>`（`host_rdma` / `device_rdma` 使用） |
 | `ASCEND_NPU_PHY_ID` | 容器内 NPU 物理 ID |
 | `ENABLE_ASCEND_TRANSFER_WITH_MOONCAKE` | 是否使用 Mooncake + MemFabric 混合模式 |
 

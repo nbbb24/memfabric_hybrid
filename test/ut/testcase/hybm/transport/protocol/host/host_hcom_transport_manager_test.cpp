@@ -10,8 +10,13 @@
 * See the Mulan PSL v2 for more details.
 */
 #include <gtest/gtest.h>
+
+#include <arpa/inet.h>
 #include <limits>
+#include <netinet/in.h>
 #include <string>
+#include <sys/socket.h>
+#include <unistd.h>
 
 #define private   public
 #define protected public
@@ -98,6 +103,17 @@ int FakeServiceBindFailFirst(Hcom_Service, const char *, Service_ChannelHandler)
 }
 int FakeServiceStart(Hcom_Service)
 {
+    return 0;
+}
+
+// hcom binds the OOB port inside ServiceStart, so a start failure is what a port conflict really produces.
+int g_serviceStartFailTimes = 0;
+int FakeServiceStartFailFirst(Hcom_Service)
+{
+    if (g_serviceStartFailTimes > 0) {
+        g_serviceStartFailTimes--;
+        return -1;
+    }
     return 0;
 }
 int FakeServiceDestroy(Hcom_Service, const char *)
@@ -952,6 +968,129 @@ TEST(HcomTransportManagerTest, OpenDevice_BindPortConflict_RetriesWithOffset)
     EXPECT_EQ(mgr->localNic_, "tcp://127.0.0.1:2050");
     mgr->CloseDevice();
     g_serviceBindFailTimes = 0;
+}
+
+TEST(HcomTransportManagerTest, OpenDevice_ServiceStartPortConflict_RetriesWithOffset)
+{
+    DlHcomApiFnGuard guard;
+    DlHcomApi::gServiceCreate = &FakeServiceCreate;
+    DlHcomApi::gServiceBind = &FakeServiceBind;
+    DlHcomApi::gServiceStart = &FakeServiceStartFailFirst;
+    DlHcomApi::gServiceDestroy = &FakeServiceDestroy;
+    DlHcomApi::gServiceSetTlsOptions = &FakeSetTlsOptions;
+    DlHcomApi::gServiceRegisterChannelBrokerHandler = &FakeRegisterChannelBrokerHandler;
+    DlHcomApi::gServiceRegisterHandler = &FakeRegisterHandler;
+    DlHcomApi::gServiceSetDeviceIpMask = &FakeSetDeviceIpMask;
+    DlHcomApi::gSetExternalLogger = &FakeSetExternalLogger;
+
+    auto mgr = std::make_shared<HcomTransportManager>();
+    TransportOptions opts{};
+    opts.rankId = 1;
+    opts.rankCount = 2;
+    opts.protocol = HYBM_DOP_TYPE_HOST_TCP;
+    opts.nic = "tcp://127.0.0.1:39000";
+
+    g_serviceStartFailTimes = 1;
+    EXPECT_EQ(mgr->OpenDevice(opts), BM_OK);
+    EXPECT_EQ(mgr->localNic_, "tcp://127.0.0.1:39002");
+    mgr->CloseDevice();
+    g_serviceStartFailTimes = 0;
+}
+
+TEST(HcomTransportManagerTest, OpenDevice_OccupiedBasePort_SkipsToNextPort)
+{
+    DlHcomApiFnGuard guard;
+    DlHcomApi::gServiceCreate = &FakeServiceCreate;
+    DlHcomApi::gServiceBind = &FakeServiceBind;
+    DlHcomApi::gServiceStart = &FakeServiceStart;
+    DlHcomApi::gServiceDestroy = &FakeServiceDestroy;
+    DlHcomApi::gServiceSetTlsOptions = &FakeSetTlsOptions;
+    DlHcomApi::gServiceRegisterChannelBrokerHandler = &FakeRegisterChannelBrokerHandler;
+    DlHcomApi::gServiceRegisterHandler = &FakeRegisterHandler;
+    DlHcomApi::gServiceSetDeviceIpMask = &FakeSetDeviceIpMask;
+    DlHcomApi::gSetExternalLogger = &FakeSetExternalLogger;
+
+    auto bindLoopback = [](int fd, uint32_t port) {
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons(static_cast<uint16_t>(port));
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        return ::bind(fd, reinterpret_cast<struct sockaddr *>(&addr), sizeof(addr)) == 0 && ::listen(fd, 1) == 0;
+    };
+
+    // hold one port and pick a base whose neighbour is free, so the expectation is deterministic
+    int held = -1;
+    uint32_t base = 0;
+    for (uint32_t candidate = 41000; candidate < 41100 && held < 0; ++candidate) {
+        int first = ::socket(AF_INET, SOCK_STREAM, 0);
+        int second = ::socket(AF_INET, SOCK_STREAM, 0);
+        if (first < 0 || second < 0) {
+            break;
+        }
+        if (bindLoopback(first, candidate) && bindLoopback(second, candidate + 1)) {
+            ::close(second);
+            held = first;
+            base = candidate;
+        } else {
+            ::close(first);
+            ::close(second);
+        }
+    }
+    ASSERT_GE(held, 0);
+
+    auto mgr = std::make_shared<HcomTransportManager>();
+    TransportOptions opts{};
+    opts.rankId = 0;
+    opts.rankCount = 1;
+    opts.protocol = HYBM_DOP_TYPE_HOST_TCP;
+    opts.nic = "tcp://127.0.0.1:" + std::to_string(base);
+
+    EXPECT_EQ(mgr->OpenDevice(opts), BM_OK);
+    EXPECT_EQ(mgr->localNic_, "tcp://127.0.0.1:" + std::to_string(base + 1));
+    mgr->CloseDevice();
+    ::close(held);
+}
+
+// the retry window must fit below 65535, otherwise the incremented port would wrap and hcom would listen elsewhere
+TEST(HcomTransportManagerTest, OpenDevice_RejectsBasePortWithoutRetryHeadroom)
+{
+    DlHcomApiFnGuard guard;
+    DlHcomApi::gSetExternalLogger = &FakeSetExternalLogger;
+
+    auto mgr = std::make_shared<HcomTransportManager>();
+    TransportOptions opts{};
+    opts.rankId = 1;
+    opts.rankCount = 2;
+    opts.protocol = HYBM_DOP_TYPE_HOST_TCP;
+    opts.nic = "tcp://127.0.0.1:65534";
+
+    EXPECT_EQ(mgr->OpenDevice(opts), BM_INVALID_PARAM);
+    EXPECT_EQ(mgr->slot_, HcomTransportManager::INVALID_SLOT);
+}
+
+// 探测不了本地地址时必须立即失败并报 errno，不能把候选端口都当成“被占”顺延下去
+TEST(HcomTransportManagerTest, OpenDevice_UnbindableAddressFailsFast)
+{
+    DlHcomApiFnGuard guard;
+    DlHcomApi::gServiceCreate = &FakeServiceCreate;
+    DlHcomApi::gServiceBind = &FakeServiceBind;
+    DlHcomApi::gServiceStart = &FakeServiceStart;
+    DlHcomApi::gServiceDestroy = &FakeServiceDestroy;
+    DlHcomApi::gServiceSetTlsOptions = &FakeSetTlsOptions;
+    DlHcomApi::gServiceRegisterChannelBrokerHandler = &FakeRegisterChannelBrokerHandler;
+    DlHcomApi::gServiceRegisterHandler = &FakeRegisterHandler;
+    DlHcomApi::gServiceSetDeviceIpMask = &FakeSetDeviceIpMask;
+    DlHcomApi::gSetExternalLogger = &FakeSetExternalLogger;
+
+    auto mgr = std::make_shared<HcomTransportManager>();
+    TransportOptions opts{};
+    opts.rankId = 0;
+    opts.rankCount = 1;
+    opts.protocol = HYBM_DOP_TYPE_HOST_TCP;
+    opts.nic = "tcp://192.0.2.1:2048"; // TEST-NET-1, never configured locally
+
+    EXPECT_EQ(mgr->OpenDevice(opts), BM_DL_FUNCTION_FAILED);
+    EXPECT_EQ(mgr->slot_, HcomTransportManager::INVALID_SLOT);
 }
 
 // PrepareThreadLocalStream should create stream once and reuse.

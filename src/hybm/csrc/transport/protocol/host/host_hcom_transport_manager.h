@@ -117,9 +117,11 @@ private:
 
     Result CheckTransportOptions(const TransportOptions &options);
 
-    // Binds from basePort + group rankId and retries with a small increment on conflict; on success localNic_
-    // holds the address actually bound.
-    Result BindServiceWithPortRetry();
+    // hcom creates the OOB listener inside ServiceStart (ServiceBind only records the address), so the retry has to
+    // wrap create/bind/start; localNic_ then holds the address that really listens and is published to peers.
+    Result CreateAndBindHcomServiceOnPort();
+    Result StartHcomServiceWithPortRetry();
+    static constexpr uint32_t OOB_PORT_ATTEMPTS = 64U;
 
     // ---- per-instance callback routing ----
     // HCOM's static callbacks carry no instance context, so every instance gets a slot and a per-slot

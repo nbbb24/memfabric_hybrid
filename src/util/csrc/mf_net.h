@@ -9,11 +9,13 @@ Copyright (c) Huawei Technologies Co., Ltd. 2025-2025. All rights reserved.
 #include <netinet/in.h>
 #include <arpa/inet.h>
 #include <unistd.h>
+#include <cerrno>
 #include <chrono>
 #include <cstring>
 #include <functional>
 #include <cstdint>
 #include <random>
+#include <string>
 
 namespace ock {
 namespace mf {
@@ -32,6 +34,42 @@ uint16_t SelectRandomTcpPort(uint16_t minPort, uint16_t maxPort, TryPort tryPort
         }
     }
     return 0;
+}
+
+enum class TcpPortProbe {
+    BINDABLE,
+    IN_USE,
+    UNAVAILABLE,
+};
+
+inline TcpPortProbe ProbeTcpPort(const std::string &ip, uint16_t port, int &probeErrno)
+{
+    probeErrno = 0;
+    const int fd = ::socket(AF_INET, SOCK_STREAM, 0);
+    if (fd < 0) {
+        probeErrno = errno;
+        return TcpPortProbe::UNAVAILABLE;
+    }
+    int reuse = 1;
+    (void)::setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+    sockaddr_in addr{};
+    addr.sin_family = AF_INET;
+    addr.sin_port = htons(port);
+    if (::inet_pton(AF_INET, ip.c_str(), &addr.sin_addr) != 1) {
+        (void)::close(fd);
+        probeErrno = EINVAL;
+        return TcpPortProbe::UNAVAILABLE;
+    }
+    auto result = TcpPortProbe::BINDABLE;
+    if (::bind(fd, reinterpret_cast<sockaddr *>(&addr), sizeof(addr)) != 0) {
+        probeErrno = errno;
+        result = (probeErrno == EADDRINUSE) ? TcpPortProbe::IN_USE : TcpPortProbe::UNAVAILABLE;
+    } else if (::listen(fd, 1) != 0) {
+        probeErrno = errno;
+        result = TcpPortProbe::UNAVAILABLE;
+    }
+    (void)::close(fd);
+    return result;
 }
 
 enum IpType {
