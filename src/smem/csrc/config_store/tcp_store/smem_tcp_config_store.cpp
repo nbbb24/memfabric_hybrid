@@ -175,7 +175,7 @@ TcpConfigStore::~TcpConfigStore() noexcept
 
 int TcpConfigStore::Join(const RankFullInfo &info) noexcept
 {
-    STORE_LOG_INFO("TcpConfigStore.Join: info=" << info);
+    STORE_LOG_DEBUG("TcpConfigStore.Join: info=" << info);
     {
         std::lock_guard<std::recursive_mutex> lock(mutex_);
         localRankInfo_ = info;
