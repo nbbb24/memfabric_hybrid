@@ -29,7 +29,7 @@ nav:
           - wiki/user_guide/memory_transport/index.md
           - MemFabric 内存管理: wiki/user_guide/memory_transport/MemFabric内存管理.md
           - DEVICE_RDMA 内存申请: wiki/user_guide/memory_transport/DEVICE_RDMA 内存申请.md
-          - A5 1G 大页配置教程: wiki/user_guide/memory_transport/A5 1G大页配置教程.md
+          - 大页配置: wiki/user_guide/memory_transport/大页配置.md
           - NUMA 亲和配置: wiki/user_guide/memory_transport/Numa亲和内存分配.md
           - 共享内存 fd 与批量复制接口: wiki/user_guide/memory_transport/通过共享内存fd提供host侧GVA内存和批量复制带部分失败接口说明.md
       - 🛡️ ConfigStore 与高可用:
