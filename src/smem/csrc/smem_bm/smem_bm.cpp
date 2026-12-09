@@ -10,6 +10,7 @@
  * See the Mulan PSL v2 for more details.
 */
 #include <algorithm>
+#include <cstdlib>
 #include <mutex>
 #include <new>
 #include <numeric>
@@ -328,6 +329,14 @@ static int32_t SmemBmFillNodeIdentity(const SmemBmEntryManager &manager, hybm_op
                                        "resolve node identity failed: metaIp=" << metaIp << " localIp=" << localIp
                                                                                << " reason=invalid ip literal");
         return SM_INVALID_PARAM;
+    }
+    const char *rawGroup = std::getenv(env::TEST_MF_STANDALONE_NODE_GROUP_ENV);
+    uint32_t nodeGroup = 0U;
+    if (rawGroup != nullptr && MfEnvUtil::GetOptionalUint(rawGroup, nodeGroup)) {
+        SmemHybmHelper::ApplyTestStandaloneNodeGroup(nodeGroup, options.localIp);
+        SM_LOG_WARN("test standalone node group configured, rank=" << options.rankId << " group=" << nodeGroup
+                                                                   << ", real localIp=" << localIp
+                                                                   << ", metaIp=" << metaIp);
     }
     return SM_OK;
 }

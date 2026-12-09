@@ -67,6 +67,8 @@ inline const std::string MF_LOG_LEVEL = GetEnvStr("MF_LOG_LEVEL", "ASCEND_MF_LOG
 inline const std::string MF_SOCKET_URL = GetEnvStr("MF_SOCKET_URL");
 inline const std::string MF_TRANSPORT_MANAGER = GetEnvStr("MF_TRANSPORT_MANAGER", "TRANSPORT_MANAGER");
 inline const std::string TEST_MF_TRANSPORT_FULL_MESH = GetEnvStr("TEST_MF_TRANSPORT_FULL_MESH");
+// 单容器独立部署测试开关：按节点组号模拟同机/跨机；0 表示保持真实身份。
+inline constexpr const char *TEST_MF_STANDALONE_NODE_GROUP_ENV = "TEST_MF_STANDALONE_NODE_GROUP";
 inline const std::string MF_CONFIG_STORE_URL = GetEnvStr("MF_CONFIG_STORE_URL", "ASCEND_MF_STORE_URL");
 inline const std::string MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S = GetEnvStr("MF_CONFIG_STORE_HEARTBEAT_TIMEOUT_S");
 inline const std::string MF_CONFIG_STORE_LINK_RETRY_TIMEOUT_S = GetEnvStr("MF_CONFIG_STORE_LINK_RETRY_TIMEOUT_S");

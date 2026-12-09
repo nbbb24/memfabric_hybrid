@@ -11,6 +11,7 @@
 */
 #include <thread>
 #include <string>
+#include <cstring>
 #include <fcntl.h>
 #include <sys/mman.h>
 #include <sys/stat.h>
@@ -2332,4 +2333,23 @@ TEST_F(SmemBmTest, NodeIdentityIpEncoding)
     EXPECT_FALSE(SmemHybmHelper::FillIpAddr("not-an-ip", invalid));
     EXPECT_EQ(invalid[0], 0U);
     EXPECT_EQ(invalid[3], 0U);
+}
+
+// UT-05: TEST_MF_STANDALONE_NODE_GROUP 按组改写身份：0 为真实组，同组一致，不同组不同。
+TEST_F(SmemBmTest, NodeIdentityStandaloneNodeGroup)
+{
+    uint32_t base[4] = {1U, 2U, 3U, 4U};
+    uint32_t group0[4] = {1U, 2U, 3U, 4U};
+    SmemHybmHelper::ApplyTestStandaloneNodeGroup(0, group0);
+    EXPECT_EQ(std::memcmp(group0, base, sizeof(base)), 0);
+
+    uint32_t group1a[4] = {1U, 2U, 3U, 4U};
+    uint32_t group1b[4] = {1U, 2U, 3U, 4U};
+    uint32_t group2[4] = {1U, 2U, 3U, 4U};
+    SmemHybmHelper::ApplyTestStandaloneNodeGroup(1, group1a);
+    SmemHybmHelper::ApplyTestStandaloneNodeGroup(1, group1b);
+    SmemHybmHelper::ApplyTestStandaloneNodeGroup(2, group2);
+    EXPECT_EQ(std::memcmp(group1a, group1b, sizeof(group1a)), 0);
+    EXPECT_NE(std::memcmp(group1a, group2, sizeof(group1a)), 0);
+    EXPECT_NE(std::memcmp(group1a, base, sizeof(group1a)), 0);
 }

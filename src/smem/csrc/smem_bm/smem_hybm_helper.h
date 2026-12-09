@@ -42,6 +42,13 @@ public:
         return false;
     }
 
+    // TEST-only：在真实 localIp 上加上节点组号；0 表示真实机器组（身份不变），
+    // 同组得到相同身份，不同组得到不同身份，用于模拟部分 rank 同机、部分 rank 跨机。
+    static inline void ApplyTestStandaloneNodeGroup(uint32_t group, uint32_t localIp[4]) noexcept
+    {
+        localIp[0] = htonl(ntohl(localIp[0]) + group);
+    }
+
     static inline hybm_mem_type TransHybmMemType(uint64_t localDRAMSize, uint64_t localHBMSize)
     {
         uint32_t resultMemType = 0;
