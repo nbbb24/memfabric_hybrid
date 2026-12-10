@@ -1,7 +1,7 @@
 # mfcli benchmark
 
 测量配对 rank 之间的传输带宽，默认使用 BM 共享内存池；`mfcli benchmark trans` 使用 Trans 注册缓冲区。
-可见的卡两两配对，每次复制都访问**对端 rank** 的内存。需要在 NPU 环境下运行。
+默认模式下可见的卡两两配对，每次复制都访问**对端 rank** 的内存。需要在 NPU 环境下运行。
 
 命令格式：`mfcli benchmark [bm|trans] [参数]`，默认 BM。
 
@@ -49,6 +49,21 @@ mfcli benchmark trans --direction d2rd,rd2d --block-size 8M --batch-size 1500
 卡按选择顺序分成前后两组，再按组内顺序配对；例如四个 rank 配成 `0↔2`、`1↔3`。
 `--device` 使用逻辑卡号；例如 `ASCEND_RT_VISIBLE_DEVICES=2,5` 时，`--device 0,1` 对应物理卡 2、5。
 
+## BM standalone 模式
+
+分层协议 `host_shm:device_rdma`（A2）和 `host_shm:device_urma`（A5）启用 BM standalone 部署。
+每台机器启动一个提供 DRAM 的 Provider，每张选中的 NPU 启动一个 Proxy。
+支持单卡和奇数张卡。每个 Proxy 使用独立的 DRAM 分片，支持 `D2rH`（写）和 `rH2D`（读）。
+
+```bash
+mfcli benchmark bm --protocol host_shm:device_rdma --device 0
+mfcli benchmark bm --protocol host_shm:device_urma --ip "tcp://<A_IP>:12060" --device 0-2
+```
+
+第一条命令通过 HOST_SHM 访问本机 Provider。第二条命令在两台机器各执行一次，两端选卡数量须相同。
+两端 Proxy 轮流向对端 Provider 发起 D2rH 和 rH2D，拥有 --ip 的一端汇总双侧平均带宽。
+用两个容器模拟两台机器时，须为每个容器配置独立且互通的网络地址，确保两端均可访问 A 的存储和同步端口。
+
 ## 跨机
 
 两台机器执行**同一条命令**，`--ip` 填其中一台（记作 A）的地址：
@@ -79,7 +94,7 @@ Trans 两端执行 `mfcli benchmark trans --ip "tcp://<A_IP>:12060"`。
 | `--transfer-size` | `128M` | 每批目标字节数，支持K/M/G；batch=目标字节数÷块大小向下取整，最小1；实际传输量为block×batch |
 | `--copy-count` | `5` | 计时的批量复制次数，必须为正数 |
 | `--warmup-count` | `5` | 不计时的预热次数，可以为 0 |
-| `--protocol` | `auto` | 按机型自动选择：A2 为 `device_rdma`，A3 为 `sdma`，A5 为 `device_urma`。也可显式指定 `sdma`、`device_rdma`、`device_urma`、`host_rdma`、`host_urma`、`host_tcp` |
+| `--protocol` | `auto` | 按机型自动选择：A2 为 `device_rdma`，A3 为 `sdma`，A5 为 `device_urma`。也可显式指定 `sdma`、`device_rdma`、`device_urma`、`host_rdma`、`host_urma`、`host_tcp`。BM standalone 使用 `host_shm:device_rdma` 或 `host_shm:device_urma` |
 | `--ip` | `tcp://127.0.0.1:12050` | 配置存储地址，跨机时填 A 机地址；端口 +1 用于同步 |
 | `--nic`（兼容 `--rdma`） | `tcp://0.0.0.0:10005` | 本机传输 NIC 地址；host 协议跨机时需填本机可达的 NIC IP，与两端相同的 `--ip` 不同 |
 | `--group` | 自动 | 一般不需要。默认按 `--ip` 是否属于本机判断；同一台机器起两条命令时用 `0`/`1` 区分 |

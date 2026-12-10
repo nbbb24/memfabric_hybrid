@@ -26,26 +26,29 @@ class PairwiseBenchmark:
 
     def run(self):
         results = []
+        turns = (0, 1) if self.params.is_standalone and self.params.group >= 0 else (None,)
         for phase in self.params.phases:
             for size in self.params.block_sizes:
                 try:
-                    row = self._run_case(phase, size)
+                    for turn in turns:
+                        row = self._run_case(phase, size, turn)
+                        if row is not None:
+                            results.append(row)
                 except PeerFailedError:
                     raise
                 except Exception as error:
                     raise RuntimeError(f"direction={phase.name} block_size={size} peer={self.peer}: {error}") from error
-                if row is not None:
-                    results.append(row)
         return results
 
-    def _run_case(self, phase, size):
-        initiator = self.params.group_of(self.rank_id) == phase.initiator_group
-        stage = f"{phase.name}/{size}"
-        case = self.case_type(phase, size, self.params.batch_for(size), self.rank, self.peer)
-        if initiator:
-            case.prepare_initiator()
-        elif phase.op == "read" or self.params.backend == "trans":
-            case.seed_own_slot()
+    def _run_case(self, phase, size, initiator_group=None):
+        initiator = self.params.is_initiator(self.rank_id, phase, initiator_group)
+        stage = f"{phase.name}/{size}" if initiator_group is None else f"{phase.name}/{size}/g{initiator_group}"
+        if initiator or not self.params.is_standalone:
+            case = self.case_type(phase, size, self.params.batch_for(size), self.rank, self.peer)
+            if initiator:
+                case.prepare_initiator()
+            elif phase.op == "read" or self.params.backend == "trans":
+                case.seed_own_slot()
         self.sync.barrier(f"{stage}/prepared")
         if initiator:
             case.connect()
@@ -82,10 +85,12 @@ def measure(case, count):
     }
 
 
-def rows_to_report(params, rank_id, sync):
+def rows_to_report(params, rank_id, sync, results=None):
     # Rank 0 reports both groups; in cross-machine mode the group 1 command reports only its own rows.
     if rank_id == 0:
         return sync.gather()
     if params.group == 1:
+        if results is not None:
+            return results
         return [row for row in sync.gather() if row["rank_id"] == rank_id]
     return []

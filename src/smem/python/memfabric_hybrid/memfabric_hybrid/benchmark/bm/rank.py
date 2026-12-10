@@ -22,13 +22,14 @@ from ..common.native import configure_native_logging, require_ok
 
 LOGGER = logging.getLogger(__name__)
 _ALIGNMENT = 4096
-_GIB = 1024**3
 _PROTOCOL_TO_DATA_OP = {
     "sdma": bm.BmDataOpType.SDMA,
     "device_rdma": bm.BmDataOpType.DEVICE_RDMA,
     "device_urma": bm.BmDataOpType.DEVICE_URMA,
     "host_rdma": bm.BmDataOpType.HOST_RDMA,
     "host_urma": bm.BmDataOpType.HOST_URMA,
+    "host_shm:device_rdma": bm.BmDataOpType(int(bm.BmDataOpType.HOST_SHM) | int(bm.BmDataOpType.DEVICE_RDMA)),
+    "host_shm:device_urma": bm.BmDataOpType(int(bm.BmDataOpType.HOST_SHM) | int(bm.BmDataOpType.DEVICE_URMA)),
     "host_tcp": bm.BmDataOpType.HOST_TCP,
 }
 _POOL_MEM = {"device": bm.BmMemType.DEVICE, "host": bm.BmMemType.HOST}
@@ -41,19 +42,21 @@ class BmRank:
 
     def __init__(self, params, rank_id, local_index):
         self.params, self.rank_id = params, rank_id
-        self.device_index = params.device_indices[local_index]  # logical id for torch.npu and BM
-        self.device_id = params.devices[local_index]  # physical id, for reports only
+        self.is_provider = params.is_provider(rank_id)
+        self.device_index = 0 if self.is_provider else params.local_device_index(rank_id)
+        self.device_id = None if self.is_provider else params.local_device_id(rank_id)
         self.handle = None
         self.buffers = {}  # local mem type -> (raw tensor kept alive, aligned view)
         self.registered = []
 
     def initialize(self):
-        torch.npu.set_device(self.device_index)
+        if not self.is_provider:
+            torch.npu.set_device(self.device_index)
         configure_native_logging(self.params.log)
         require_ok(mf.initialize(), "mf.initialize")
         self._initialize_bm()
         self.handle = self._create_pool()
-        if self.params.protocol == "device_rdma":
+        if not self.is_provider and self.params.protocol in ("device_rdma", "host_shm:device_rdma"):
             memories = {phase.local_mem for phase in self.params.phases}
             if any(phase.op == "read" for phase in self.params.phases):
                 memories.add("device")
@@ -61,12 +64,12 @@ class BmRank:
                 self.buffer(mem)
         require_ok(self.handle.join(), "handle.join")
 
-    def slot(self, rank_id, mem):
+    def slot(self, rank_id, mem, offset=0):
         """GVA base of `rank_id`'s HBM or DRAM pool slot."""
         gva = self.handle.peer_rank_ptr(rank_id, _POOL_MEM[mem])
         if not gva:
             raise RuntimeError(f"pool slot address is unavailable: rank={rank_id} mem={mem}")
-        return gva
+        return gva + offset
 
     def buffer(self, mem):
         """Aligned, registered local working buffer of payload size, allocated on first use.
@@ -110,17 +113,27 @@ class BmRank:
 
     def _create_pool(self):
         hbm = self.params.local_hbm_size
-        dram = max(4 * _GIB, -(-self.params.payload_size // _GIB) * _GIB)
+        dram = self.params.dram_size
         handle = bm.create2(
             id=0,
-            local_dram_size=dram,
+            local_dram_size=dram if self.is_provider or not self.params.is_standalone else 0,
             max_dram_size=dram,
             local_hbm_size=hbm,
             max_hbm_size=hbm,
             data_op_type=_PROTOCOL_TO_DATA_OP[self.params.protocol],
             enable_56bits_gva=True,
-            flags=_NUMA_AUTO_FLAGS,
+            flags=0 if self.params.is_standalone else _NUMA_AUTO_FLAGS,
         )
         if handle is None:
             raise RuntimeError(f"bm.create2 failed: hbm={hbm} detail={mf.get_last_err_msg()}")
         return handle
+
+    def cleanup_provider(self):
+        try:
+            require_ok(self.handle.leave(), "handle.leave")
+        finally:
+            try:
+                self.handle.destroy()
+                self.handle = None
+            finally:
+                bm.uninitialize()

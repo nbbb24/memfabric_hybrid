@@ -29,6 +29,7 @@ class BenchmarkSync:
     def __init__(self, params, rank_id):
         from torch.distributed import TCPStore
 
+        self.group = params.group
         self.rank_id = rank_id
         self.world_size = params.world_size
         self.timeout = params.sync_timeout
@@ -58,6 +59,10 @@ class BenchmarkSync:
 
     def agree(self, signature):
         """Fail fast, before BM join, when the commands were started with different settings."""
+        if self.group in (0, 1):
+            self._agree_group(self.group, signature)
+            self.barrier("configuration ready")
+            return
         encoded = json.dumps(signature, sort_keys=True)
         self.store.set(f"config/{self.rank_id}", encoded)
         self.barrier("configuration ready")
@@ -67,6 +72,34 @@ class BenchmarkSync:
             if actual != local:
                 diff = {key: (actual.get(key), local.get(key)) for key in local if actual.get(key) != local.get(key)}
                 raise ValueError(f"benchmark configuration mismatch with rank={rank}: (theirs, ours)={diff}")
+
+    def _agree_group(self, group, signature):
+        encoded = json.dumps(signature, sort_keys=True)
+        self.store.set(f"group config/{group}", encoded)
+        peer_key = f"group config/{1 - group}"
+        self._wait([peer_key], "group configuration")
+        peer = json.loads(self.store.get(peer_key))
+        local = json.loads(encoded)
+        if peer != local:
+            diff = {
+                key: (peer.get(key), local.get(key))
+                for key in sorted(local.keys() | peer.keys())
+                if key not in local or key not in peer or local[key] != peer[key]
+            }
+            raise ValueError(f"benchmark configuration mismatch with group={1 - group}: (theirs, ours)={diff}")
+
+    def set(self, key, value):
+        self.store.set(key, value)
+
+    def get(self, key):
+        return self.store.get(key)
+
+    def wait_keys(self, keys, stage, deadline=None):
+        self._wait(keys, stage, deadline)
+
+    def wait_event(self, event, stage, deadline):
+        while not event.wait(0.1):
+            self._check_wait(stage, deadline)
 
     def publish(self, results):
         self.store.set(f"results/{self.rank_id}", json.dumps(results))
@@ -101,11 +134,15 @@ class BenchmarkSync:
         except Exception as error:  # noqa: BLE001 - the store host may itself have crashed
             LOGGER.warning("failed to acknowledge rank exit: rank=%s error=%s", self.rank_id, error)
 
-    def _wait(self, keys, stage):
-        deadline = time.monotonic() + self.timeout
+    def _check_wait(self, stage, deadline):
+        if self.store.check(["failure"]):
+            raise PeerFailedError(f"peer failed: {self.store.get('failure').decode()}")
+        if time.monotonic() >= deadline:
+            raise TimeoutError(f"rank={self.rank_id} timed out at {stage}{self.remedy}")
+
+    def _wait(self, keys, stage, deadline=None):
+        if deadline is None:
+            deadline = time.monotonic() + self.timeout
         while not self.store.check(keys):
-            if self.store.check(["failure"]):
-                raise PeerFailedError(f"peer failed: {self.store.get('failure').decode()}")
-            if time.monotonic() >= deadline:
-                raise TimeoutError(f"rank={self.rank_id} timed out at {stage} after {self.timeout:g}s{self.remedy}")
+            self._check_wait(stage, deadline)
             time.sleep(_POLL_SEC)

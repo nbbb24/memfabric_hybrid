@@ -10,9 +10,11 @@
 
 """Pairwise phases: initiator ranks copy to the matching rank of the other group, targets only serve slots."""
 
+import json
 import logging
 import os
 import sys
+import time
 
 import torch
 
@@ -21,8 +23,8 @@ from memfabric_hybrid import bm
 from ..common.data import generate_data, wrong_bytes
 from ..common.native import configure_worker_logging, require_ok
 from ..common.pairwise import PairwiseBenchmark, rows_to_report
-from .rank import BmRank
 from ..common.sync import BenchmarkSync, PeerFailedError
+from .rank import BmRank
 
 LOGGER = logging.getLogger(__name__)
 _POISON = 0xA5
@@ -46,10 +48,11 @@ class _Case:
 
     @property
     def expected(self):
-        """Pattern of the group 0 rank of this pair: it is written by group 0 and read back by group 1."""
+        """Standalone slices use their Proxy's pattern; default pairs use the group 0 rank's pattern."""
         if self._expected is None:
             rank_id = self.rank.rank_id
-            source_rank = rank_id if self.rank.params.group_of(rank_id) == 0 else self.peer
+            params = self.rank.params
+            source_rank = rank_id if params.is_standalone or params.group_of(rank_id) == 0 else self.peer
             self._expected = torch.zeros(self.length, dtype=torch.uint8)
             generate_data(self._expected, source_rank)
         return self._expected
@@ -59,7 +62,7 @@ class _Case:
         return self.rank.buffer(self.phase.local_mem)[: self.length]
 
     def prepare_initiator(self):
-        self.remote = self.rank.slot(self.peer, self.phase.peer_mem)
+        self.remote = self.rank.slot(self.peer, self.phase.peer_mem, self.rank.params.slot_offset(self.rank.rank_id))
         writer = self.phase.op == "write"
         local_ptr = self.local.data_ptr()
         source, destination = (local_ptr, self.remote) if writer else (self.remote, local_ptr)
@@ -71,9 +74,12 @@ class _Case:
             "count": self.batch,
             "type": _COPY_TYPE[(self.phase.op, self.phase.local_mem)],
         }
-        if writer:
+        if writer or self.rank.params.is_standalone:
             self._fill_local(self.expected)
-        else:
+        if not writer:
+            if self.rank.params.is_standalone:
+                ret = self.rank.handle.copy_data(local_ptr, self.remote, self.length, bm.BmCopyType.L2G)
+                require_ok(ret, f"seed Provider slice peer={self.peer} length={self.length}")
             self._fill_local(_POISON)
 
     def seed_own_slot(self):
@@ -127,7 +133,31 @@ class _Case:
         torch.npu.synchronize()
 
 
-def run_rank(params, rank_id, local_index, queue):
+def _teardown_provider(rank, sync, params, proxies_exited):
+    deadline = time.monotonic() + params.sync_timeout
+    providers = params.provider_ranks
+    rank_id = rank.rank_id
+    sync.wait_event(proxies_exited, "local Proxy exit", deadline)
+    sync.set(f"local_proxies_exited/{rank_id}", "ready")
+    sync.wait_keys([f"local_proxies_exited/{peer}" for peer in providers], "local_proxies_exited", deadline)
+    cleanup_key = f"provider cleanup/{rank_id}"
+    try:
+        rank.cleanup_provider()
+    except Exception as error:
+        sync.set(cleanup_key, json.dumps([False, str(error)]))
+        raise
+    sync.set(cleanup_key, json.dumps([True, ""]))
+    sync.wait_keys([f"provider cleanup/{peer}" for peer in providers], "provider cleanup", deadline)
+    for peer in providers:
+        ok, msg = json.loads(sync.get(f"provider cleanup/{peer}"))
+        if not ok:
+            raise PeerFailedError(f"Provider cleanup failed: rank={peer}: {msg}")
+    sync.set(f"provider cleanup ack/{rank_id}", "done")
+    if rank_id == 0:
+        sync.wait_keys([f"provider cleanup ack/{peer}" for peer in providers], "provider cleanup ack", deadline)
+
+
+def run_rank(params, rank_id, local_index, queue, proxies_exited=None):
     """Own native resources until the child exits, after flushing its report to the parent."""
     configure_worker_logging(params.log)
     sync = None
@@ -138,16 +168,22 @@ def run_rank(params, rank_id, local_index, queue):
         rank = BmRank(params, rank_id, local_index)
         rank.initialize()
         bench = PairwiseBenchmark(rank, sync, params, _Case)
-        sync.publish(bench.run())
+        results = bench.run()
+        sync.publish(results)
         sync.barrier("results published")
-        rows = rows_to_report(params, rank_id, sync)
+        rows = rows_to_report(params, rank_id, sync, results)
         rank.unregister_buffers()
         sync.barrier("finished")
+        if rank.is_provider:
+            _teardown_provider(rank, sync, params, proxies_exited)
         queue.put({"rank_id": rank_id, "results": rows})
         exit_code = 0
     except Exception as error:  # noqa: BLE001 - report every worker failure to the parent
         LOGGER.error(
-            "benchmark rank failed: rank=%s device=%s error=%s", rank_id, params.device_indices[local_index], error
+            "benchmark rank failed: rank=%s device=%s error=%s",
+            rank_id,
+            "Provider" if params.is_provider(rank_id) else params.local_device_id(rank_id),
+            error,
         )
         queue.put({"rank_id": rank_id, "error": str(error)})
         if sync is not None:

@@ -13,7 +13,7 @@
 import logging
 
 from .common import PYTHON_LOG_LEVELS
-from .common.config import _parse_npu_devices, _resolve_protocol
+from .common.config import _parse_npu_devices, _resolve_protocol, validate_standalone_protocol
 from .common.params import build_params
 from .common.result import requested_options
 from .common.runtime import BenchmarkRunner
@@ -31,10 +31,12 @@ def run(args, *, baseline=None):
             requested = requested_options(args)
         _resolve_protocol(args)
         params = build_params(args, devices)
+        if params.is_standalone:
+            validate_standalone_protocol(params.protocol)
     except ValueError as error:
         LOGGER.error(
             "invalid benchmark configuration: %s; direction=%s block_size=%s batch_size=%s ip=%s group=%s "
-            "device=%s visible=%s transfer_size=%s",
+            "device=%s visible=%s transfer_size=%s protocol=%s",
             error,
             args.direction,
             args.block_size,
@@ -44,6 +46,7 @@ def run(args, *, baseline=None):
             args.device,
             devices,
             getattr(args, "transfer_size", None),
+            args.protocol,
         )
         return 1
     if baseline is not None:

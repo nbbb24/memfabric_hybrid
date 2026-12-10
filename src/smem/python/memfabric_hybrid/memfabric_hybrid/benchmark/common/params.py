@@ -18,6 +18,8 @@ import socket
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
+STANDALONE_PROTOCOLS = ("host_shm:device_rdma", "host_shm:device_urma")
+
 _KIB = 1024
 _GIB = 1024**3
 _MAX_BLOCK_SIZE = _GIB
@@ -27,6 +29,10 @@ _SYNC_TIMEOUT_SEC = 3600.0
 _UNITS = {"": 1, "B": 1, "K": _KIB, "M": _KIB**2, "G": _GIB}
 _MEM_CODE = {"D": "device", "H": "host"}
 _WRITE_PAIRS = (("device", "device"), ("device", "host"), ("host", "device"), ("host", "host"))
+
+
+def _align_up(size, unit):
+    return -(-size // unit) * unit
 
 
 @dataclass(frozen=True)
@@ -78,6 +84,31 @@ class BenchmarkParams:
     transfer_size: int = _DEFAULT_TRANSFER_SIZE
 
     @property
+    def is_standalone(self):
+        return self.protocol in STANDALONE_PROTOCOLS
+
+    @property
+    def proxy_count(self):
+        return len(self.devices) if self.is_standalone else 0
+
+    @property
+    def provider_ranks(self):
+        return range(0, self.world_size, self.local_rank_size)
+
+    @property
+    def slot_stride(self):
+        return _align_up(self.payload_size, 4096)
+
+    @property
+    def dram_size(self):
+        required = self.proxy_count * self.slot_stride if self.is_standalone else self.payload_size
+        return max(4 * _GIB, _align_up(required, _GIB))
+
+    @property
+    def pair_count(self):
+        return self.proxy_count if self.is_standalone else self.group_size
+
+    @property
     def group_size(self):
         return self.world_size // 2
 
@@ -88,7 +119,40 @@ class BenchmarkParams:
     def group_of(self, rank):
         return rank // self.group_size
 
+    def is_provider(self, rank):
+        return self.is_standalone and rank % self.local_rank_size == 0
+
+    def proxy_index(self, rank):
+        if not self.is_standalone or self.is_provider(rank):
+            raise ValueError(f"rank={rank} is not a Proxy")
+        return rank % self.local_rank_size - 1
+
+    def _local_device_slot(self, rank):
+        return self.proxy_index(rank) if self.is_standalone else rank - self.rank_start
+
+    def local_device_index(self, rank):
+        return self.device_indices[self._local_device_slot(rank)]
+
+    def local_device_id(self, rank):
+        return self.devices[self._local_device_slot(rank)]
+
+    def is_initiator(self, rank, phase, initiator_group=None):
+        if self.is_standalone:
+            if self.is_provider(rank):
+                return False
+            if self.group < 0 or initiator_group is None:
+                return True
+            return rank // self.local_rank_size == initiator_group
+        return self.group_of(rank) == phase.initiator_group
+
+    def slot_offset(self, rank):
+        return self.proxy_index(rank) * self.slot_stride if self.is_standalone else 0
+
     def peer_of(self, rank):
+        if self.is_standalone:
+            if self.is_provider(rank):
+                return None
+            return 0 if self.group < 0 else (1 - rank // self.local_rank_size) * self.local_rank_size
         return (rank + self.group_size) % self.world_size
 
     def batch_for(self, block_size):
@@ -159,25 +223,25 @@ def parse_device_indices(text, visible_count):
     return tuple(indices)
 
 
-def parse_directions(text):
+def parse_directions(text, phases=ALL_PHASES):
     """Parse `all`, `write`, `read` or a comma list such as `D2rD,rD2D` (case-insensitive)."""
     selected = []
-    by_name = {phase.name.upper(): phase for phase in ALL_PHASES}
+    by_name = {phase.name.upper(): phase for phase in phases}
     for token in (part.strip().upper() for part in text.split(",") if part.strip()):
         if token == "ALL":
-            matched = ALL_PHASES
+            matched = phases
         elif token in ("WRITE", "READ"):
-            matched = tuple(phase for phase in ALL_PHASES if phase.op == token.lower())
+            matched = tuple(phase for phase in phases if phase.op == token.lower())
         elif token in by_name:
             matched = (by_name[token],)
         else:
-            names = ", ".join(phase.name for phase in ALL_PHASES)
+            names = ", ".join(phase.name for phase in phases)
             raise ValueError(f"unknown direction {token!r}; use all, write, read or a list of: {names}")
         selected.extend(phase for phase in matched if phase not in selected)
     if not selected:
         raise ValueError("--direction is empty")
     # Plan order stays fixed: all writes first, then all reads.
-    return tuple(phase for phase in ALL_PHASES if phase in selected)
+    return tuple(phase for phase in phases if phase in selected)
 
 
 def resolve_group(explicit, host):
@@ -215,26 +279,35 @@ def _is_local_address(address):
     return True
 
 
-def build_params(args, visible):
-    """Validate the layout and return immutable worker parameters; raises ValueError.
-
-    `visible` lists the physical ids of the visible NPUs; logical id i is visible[i].
-    """
-    endpoint = urlsplit(args.ip)
+def _parse_endpoint(ip):
+    endpoint = urlsplit(ip)
     if endpoint.scheme != "tcp" or endpoint.hostname in (None, "0.0.0.0") or endpoint.port is None:
         raise ValueError("--ip must be tcp://<group 0 host>:<port> with a reachable host")
     if not 0 < endpoint.port < 65535:
         raise ValueError("--ip port must leave port + 1 free for benchmark synchronization")
-    indices = parse_device_indices(args.device, len(visible))
-    group = resolve_group(args.group, endpoint.hostname)
-    cross = group is not None
+    return endpoint
+
+
+def _local_rank_count(indices, standalone, cross):
+    if standalone:
+        if not indices:
+            raise ValueError("standalone requires at least one NPU")
+        return len(indices) + 1
     local = len(indices) if cross else len(indices) // 2 * 2
     if local < (1 if cross else 2):
         raise ValueError(f"not enough NPUs: selected={list(indices)}; one machine needs at least 2")
-    devices = [visible[index] for index in indices]
-    backend = getattr(args, "backend", "bm")
-    phases = parse_directions(args.direction or ("D2rD,D2rH,rD2D,rH2D" if backend == "trans" else "all"))
-    block_sizes = parse_block_sizes(args.block_size or ("16K:8M" if backend == "trans" else "16K:2M"))
+    return local
+
+
+def _resolve_phases(args, standalone, backend):
+    if standalone:
+        if backend != "bm":
+            raise ValueError(f"protocol {args.protocol} requires --backend bm")
+        return parse_directions(args.direction or "all", tuple(p for p in ALL_PHASES if p.name in ("D2rH", "rH2D")))
+    return parse_directions(args.direction or ("D2rD,D2rH,rD2D,rH2D" if backend == "trans" else "all"))
+
+
+def _resolve_transfer_size(args, backend):
     transfer_text = getattr(args, "transfer_size", None)
     if transfer_text is not None and args.batch_size is not None:
         raise ValueError("--transfer-size and --batch-size are mutually exclusive")
@@ -244,6 +317,25 @@ def build_params(args, visible):
         raise ValueError(f"--transfer-size must be positive and at most {limit} bytes for {backend}")
     if args.batch_size is not None and args.batch_size <= 0:
         raise ValueError("--batch-size must be positive")
+    return transfer_size
+
+
+def build_params(args, visible):
+    """Validate the layout and return immutable worker parameters; raises ValueError.
+
+    `visible` lists the physical ids of the visible NPUs; logical id i is visible[i].
+    """
+    endpoint = _parse_endpoint(args.ip)
+    indices = parse_device_indices(args.device, len(visible))
+    group = resolve_group(args.group, endpoint.hostname)
+    cross = group is not None
+    standalone = args.protocol in STANDALONE_PROTOCOLS
+    local = _local_rank_count(indices, standalone, cross)
+    devices = [visible[index] for index in indices]
+    backend = getattr(args, "backend", "bm")
+    phases = _resolve_phases(args, standalone, backend)
+    block_sizes = parse_block_sizes(args.block_size or ("16K:8M" if backend == "trans" else "16K:2M"))
+    transfer_size = _resolve_transfer_size(args, backend)
     params = BenchmarkParams(
         protocol=args.protocol,
         store_url=args.ip,
@@ -285,10 +377,18 @@ def _hbm_size(params):
     if not any(phase.peer_mem == "device" for phase in params.phases):
         return 0
     # HBM pool slots must hold the largest case; round up to whole GiB.
-    return max(_GIB, -(-params.payload_size // _GIB) * _GIB)
+    return max(_GIB, _align_up(params.payload_size, _GIB))
+
+
+def _validate_standalone_dram(params):
+    if params.is_standalone and params.world_size * params.dram_size > 128 * 1024**4:
+        raise ValueError(
+            f"Provider DRAM exceeds 128 TiB address limit: world_size={params.world_size} dram_size={params.dram_size}"
+        )
 
 
 def _validate(params):
+    _validate_standalone_dram(params)
     if params.copy_count <= 0 or params.warmup_count < 0:
         raise ValueError("--copy-count must be positive and --warmup-count must be nonnegative")
     limit = _MAX_PAYLOAD_SIZE

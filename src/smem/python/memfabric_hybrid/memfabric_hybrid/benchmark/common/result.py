@@ -149,7 +149,7 @@ class BenchmarkResult:
 
     def validate_replay(self, params):
         _, generation = get_benchmark_soc()
-        effective = dict(vars(params), pair_count=params.group_size)
+        effective = dict(vars(params), pair_count=params.pair_count)
         errors = self._configuration_errors(effective, {"generation": generation})
         if params.local_rank_size != self.parameters["local_rank_size"]:
             errors.append("use --device to select the matching devices")
@@ -337,7 +337,7 @@ def write_result(path, params, requested, matrix):
     parameters = dataclasses.asdict(params)
     for field in ("store_url", "nic", "sync_host", "local_ip", "rank_start", "group", "device_indices", "devices"):
         del parameters[field]
-    parameters["pair_count"] = params.group_size
+    parameters["pair_count"] = params.pair_count
     parameters["phases"] = [phase.name for phase in params.phases]
     parameters["batches"] = [
         {"block_size_bytes": size, "batch_size": params.batch_for(size)} for size in params.block_sizes

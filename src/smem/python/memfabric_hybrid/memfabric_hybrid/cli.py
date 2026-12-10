@@ -30,6 +30,18 @@ from .env_utils import get_soc_key as _get_soc_key
 
 LOGGER = logging.getLogger(__name__)
 
+_BENCHMARK_PROTOCOLS = (
+    "auto",
+    "sdma",
+    "device_rdma",
+    "device_urma",
+    "host_rdma",
+    "host_urma",
+    "host_tcp",
+    "host_shm:device_rdma",
+    "host_shm:device_urma",
+)
+
 
 def _show_version(_args: argparse.Namespace) -> int:
     version_file = Path(__file__).resolve().parent / "VERSION"
@@ -220,6 +232,11 @@ def _register_benchmark_command(components) -> None:
         "--local-ip", help="Trans local control IP (default: route to --ip); each engine uses its own port"
     )
 
+    _add_benchmark_transport_args(benchmark)
+    _add_benchmark_workload_args(benchmark)
+
+
+def _add_benchmark_transport_args(benchmark):
     benchmark.add_argument(
         "--direction",
         type=str,
@@ -234,9 +251,10 @@ def _register_benchmark_command(components) -> None:
     )
     benchmark.add_argument(
         "--protocol",
-        choices=("auto", "sdma", "device_rdma", "device_urma", "host_rdma", "host_urma", "host_tcp"),
+        choices=_BENCHMARK_PROTOCOLS,
         default="auto",
-        help="communication protocol (default: auto; A2=device_rdma, A3=sdma, A5=device_urma)",
+        help="communication protocol (default: auto; A2=device_rdma, A3=sdma, A5=device_urma). "
+        "Use host_shm:device_rdma or host_shm:device_urma for BM Provider/Proxy standalone deployment.",
     )
     benchmark.add_argument(
         "--ip",
@@ -255,6 +273,9 @@ def _register_benchmark_command(components) -> None:
         help="local transport NIC IP and port, format tcp://<ip>:<port> "
         "(--rdma is a compatibility alias; default: tcp://0.0.0.0:10005)",
     )
+
+
+def _add_benchmark_workload_args(benchmark):
     benchmark.add_argument(
         "--block-size",
         type=str,

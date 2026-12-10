@@ -17,6 +17,8 @@ import shutil
 import subprocess
 from pathlib import Path
 
+from memfabric_hybrid.env_utils import get_benchmark_soc
+
 LOGGER = logging.getLogger(__name__)
 
 
@@ -74,8 +76,6 @@ def _parse_npu_devices():
 def _resolve_protocol(args):
     if args.protocol != "auto":
         return
-    from memfabric_hybrid.env_utils import get_benchmark_soc
-
     soc, generation = get_benchmark_soc()
     protocol = {"A2": "device_rdma", "A3": "sdma", "A5": "device_urma"}.get(generation)
     if protocol is None:
@@ -85,3 +85,13 @@ def _resolve_protocol(args):
         )
     args.protocol = protocol
     LOGGER.info("benchmark protocol: requested=auto soc=%r generation=%s protocol=%s", soc, generation, protocol)
+
+
+def validate_standalone_protocol(protocol):
+    soc, generation = get_benchmark_soc()
+    allowed = {"A2": ("host_shm:device_rdma",), "A5": ("host_shm:device_urma",)}
+    if protocol not in allowed.get(generation, ()):
+        raise ValueError(
+            f"unsupported standalone protocol: soc={soc!r} generation={generation} protocol={protocol}; "
+            f"allowed protocols by generation: {allowed}"
+        )

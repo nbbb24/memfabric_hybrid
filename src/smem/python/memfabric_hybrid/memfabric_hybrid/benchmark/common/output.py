@@ -38,24 +38,36 @@ def print_peer_hint(host):
     )
 
 
-def print_start(params):
-    sizes = params.block_sizes
-    block = format_size(sizes[0]) if len(sizes) == 1 else f"{', '.join(format_size(size) for size in sizes)}"
+def _direction_field(params):
+    if params.group < 0:
+        return ("Directions", ", ".join(phase.name for phase in params.phases))
+    ranks = range(params.rank_start, params.rank_start + params.local_rank_size)
+    local = [phase.name for phase in params.phases if any(params.is_initiator(rank, phase) for rank in ranks)]
+    return ("Directions (initiated here)", ", ".join(local) or "none")
+
+
+def _standalone_fields(params):
+    if not params.is_standalone:
+        return []
+    return [
+        ("Local Providers", 1),
+        ("Local Proxies", params.proxy_count),
+        ("DRAM per Provider", format_size(params.dram_size)),
+    ]
+
+
+def _start_fields(params):
+    block = ", ".join(format_size(size) for size in params.block_sizes)
     if params.batch_size is None:
         batch = f"auto ({format_size(params.transfer_size)} target per copy, at least 1 block)"
     else:
         batch = params.batch_size
-    if params.group < 0:
-        directions = ("Directions", ", ".join(phase.name for phase in params.phases))
-    else:
-        # Each cross-machine command runs only the phases its side initiates.
-        local = [phase.name for phase in params.phases if phase.initiator_group == params.group]
-        directions = ("Directions (initiated here)", ", ".join(local) or "none")
     fields = [
         ("Protocol", params.protocol),
-        directions,
+        _direction_field(params),
         ("NPU cards (physical)", ", ".join(str(device) for device in params.devices)),
     ]
+    fields.extend(_standalone_fields(params))
     if params.idle_devices:
         idle = ", ".join(str(device) for device in params.idle_devices)
         fields.append(("Unused NPU cards", f"{idle} (pairs need an even card count on one machine)"))
@@ -77,6 +89,11 @@ def print_start(params):
                 ("Local control IP", params.local_ip),
             ]
         )
+    return fields
+
+
+def print_start(params):
+    fields = _start_fields(params)
     print("\n" + "=" * 88, flush=True)
     print(f"[benchmark] Starting {params.backend.upper()} benchmark", flush=True)
     for label, value in fields:
