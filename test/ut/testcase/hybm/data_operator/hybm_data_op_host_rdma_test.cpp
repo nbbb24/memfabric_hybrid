@@ -14,16 +14,17 @@
 #include <mockcpp/mockcpp.hpp>
 
 #include "hybm_data_op_host_rdma.h"
-#include "hybm_transport_manager.h"
+#include "standalone_host_rdma_transport_manager.h"
 #include "vendor/vendor_api.h"
 #include "hybm_functions.h"
 
 #define MOCKER_CPP(api, TT) MOCKCPP_NS::mockAPI(#api, reinterpret_cast<TT>(api))
 
-class TransportManagerMock : public ock::mf::transport::TransportManager {
+template<class Base>
+class HostTransportMock : public Base {
 public:
-    TransportManagerMock() = default;
-    ~TransportManagerMock() override = default;
+    HostTransportMock() = default;
+    ~HostTransportMock() override = default;
 
     ock::mf::Result OpenDevice(const ock::mf::transport::TransportOptions &options) noexcept override
     {
@@ -39,6 +40,7 @@ public:
 
     ock::mf::Result RegisterMemoryRegion(const ock::mf::transport::TransportMemoryRegion &memory) noexcept override
     {
+        registeredRegion = memory;
         registerMemoryRegionCount++;
         return registerMemoryRegionResult;
     }
@@ -104,6 +106,7 @@ public:
     ock::mf::Result WriteRemoteAsync(uint32_t rankId, uint64_t srcAddr, uint64_t destAddr,
                                      uint64_t length) noexcept override
     {
+        writeSources.push_back(srcAddr);
         writeRemoteAsyncCount++;
         return writeRemoteAsyncResult;
     }
@@ -111,6 +114,7 @@ public:
     ock::mf::Result ReadRemoteAsync(uint32_t rankId, uint64_t destAddr, uint64_t srcAddr,
                                     uint64_t length) noexcept override
     {
+        readDestinations.push_back(destAddr);
         readRemoteAsyncCount++;
         return readRemoteAsyncResult;
     }
@@ -130,6 +134,7 @@ public:
     ock::mf::Result ReadRemoteBatchAsync(uint32_t rankId, const ock::mf::CopyDescriptor &descriptor) noexcept override
     {
         readRemoteBatchAsyncCount++;
+        readBatchDescriptor = descriptor;
         return readRemoteBatchAsyncResult;
     }
 
@@ -138,6 +143,11 @@ public:
         queryHasRegisteredCount++;
         return queryHasRegisteredResult;
     }
+
+    ock::mf::transport::TransportMemoryRegion registeredRegion{};
+    std::vector<uint64_t> writeSources;
+    std::vector<uint64_t> readDestinations;
+    ock::mf::CopyDescriptor readBatchDescriptor;
 
     // 计数器
     uint64_t openDeviceCount{0};
@@ -180,6 +190,9 @@ public:
     // 重置方法
     void Reset() noexcept
     {
+        registeredRegion = {};
+        writeSources.clear();
+        readDestinations.clear();
         openDeviceCount = 0;
         closeDeviceCount = 0;
         registerMemoryRegionCount = 0;
@@ -218,6 +231,9 @@ public:
     }
 };
 
+using TransportManagerMock = HostTransportMock<ock::mf::transport::TransportManager>;
+using StandaloneTransportMock = HostTransportMock<ock::mf::transport::host::StandaloneHostRdmaTransportManager>;
+
 class HybmDataOpHostRdmaTest : public testing::Test {
 public:
     void SetUp() override
@@ -230,10 +246,15 @@ public:
             .will(returnValue(0));
 
         // 模拟 AscendApiImpl::MemcpyAsync 方法
+        aclCopies.clear();
         MOCKER_CPP(&ock::mf::AscendApiImpl::MemcpyAsync,
                    ock::mf::Result(*)(ock::mf::AscendApiImpl *, void *, size_t, const void *, size_t, uint32_t, void *))
             .stubs()
-            .will(returnValue(0));
+            .will(invoke(+[](ock::mf::AscendApiImpl *, void *dst, size_t, const void *src, size_t size, uint32_t kind,
+                             void *) -> ock::mf::Result {
+                aclCopies.push_back({src, dst, size, kind});
+                return BM_OK;
+            }));
 
         // 模拟 AscendApiImpl::SynchronizeStream 方法
         MOCKER_CPP(&ock::mf::AscendApiImpl::SynchronizeStream, ock::mf::Result(*)(ock::mf::AscendApiImpl *, void *))
@@ -258,6 +279,21 @@ public:
     }
 
 protected:
+    struct AclCopy {
+        const void *src;
+        void *dst;
+        size_t size;
+        uint32_t kind;
+    };
+    inline static std::vector<AclCopy> aclCopies;
+
+    auto UseStandaloneTransport()
+    {
+        auto manager = std::make_shared<StandaloneTransportMock>();
+        dataOp_ = std::make_shared<ock::mf::HostDataOpRDMA>(rankId_, manager);
+        return manager;
+    }
+
     uint32_t rankId_{0};
     std::shared_ptr<TransportManagerMock> transportManagerMock_;
     std::shared_ptr<ock::mf::HostDataOpRDMA> dataOp_;
@@ -933,4 +969,179 @@ TEST_F(HybmDataOpHostRdmaTest, test_inner_batch_read_rh2lh_indirect)
     ret = dataOp_->BatchDataCopy(params, HYBM_GLOBAL_HOST_TO_LOCAL_HOST, options);
     // 由于可能存在初始化问题，所以不严格要求返回BM_OK
     ASSERT_TRUE(ret == BM_OK || ret == BM_MALLOC_FAILED);
+}
+
+TEST_F(HybmDataOpHostRdmaTest, StandaloneRegisteredHbmWritesDirectlyAndReadsViaSwap)
+{
+    void *hbm[] = {reinterpret_cast<void *>(0x1000), reinterpret_cast<void *>(0x2000)};
+    void *remote[] = {reinterpret_cast<void *>(0x8000), reinterpret_cast<void *>(0x9000)};
+    const uint64_t sizes[] = {64, 128};
+    const std::vector<uint64_t> hbmAddrs{reinterpret_cast<uint64_t>(hbm[0]), reinterpret_cast<uint64_t>(hbm[1])};
+    hybm_batch_copy_params read{remote, hbm, sizes, 2};
+    hybm_batch_copy_params write{hbm, remote, sizes, 2};
+    ock::mf::ExtOptions readOptions{};
+    readOptions.srcRankId = rankId_ + 1;
+    readOptions.stream = reinterpret_cast<void *>(1);
+
+    transportManagerMock_->queryHasRegisteredResult = true;
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    ASSERT_EQ(dataOp_->BatchDataCopy(read, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE, readOptions), BM_OK);
+    EXPECT_EQ(transportManagerMock_->readDestinations, hbmAddrs);
+    EXPECT_TRUE(aclCopies.empty());
+
+    auto manager = UseStandaloneTransport();
+    manager->queryHasRegisteredResult = true;
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    ock::mf::ExtOptions writeOptions{};
+    writeOptions.destRankId = readOptions.srcRankId;
+    ASSERT_EQ(dataOp_->BatchDataCopy(write, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, writeOptions), BM_OK);
+    EXPECT_EQ(manager->writeSources, hbmAddrs);
+    EXPECT_EQ(manager->writeRemoteBatchAsyncCount, 0U);
+
+    EXPECT_TRUE(aclCopies.empty());
+    const auto registrationChecks = manager->queryHasRegisteredCount;
+    ASSERT_EQ(dataOp_->BatchDataCopy(read, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE, readOptions), BM_OK);
+    EXPECT_EQ(manager->queryHasRegisteredCount, registrationChecks);
+    EXPECT_EQ(manager->readRemoteBatchAsyncCount, 0U);
+    ASSERT_EQ(manager->readDestinations.size(), read.batchSize);
+    ASSERT_EQ(aclCopies.size(), read.batchSize);
+    const auto &swap = manager->registeredRegion;
+    for (size_t i = 0; i < read.batchSize; ++i) {
+        const auto addr = manager->readDestinations[i];
+        ASSERT_GE(swap.size, sizes[i]);
+        ASSERT_GE(addr, swap.addr);
+        EXPECT_LE(addr - swap.addr, swap.size - sizes[i]);
+        EXPECT_EQ(aclCopies[i].src, reinterpret_cast<const void *>(addr));
+        EXPECT_EQ(aclCopies[i].dst, hbm[i]);
+        EXPECT_EQ(aclCopies[i].size, sizes[i]);
+        EXPECT_EQ(aclCopies[i].kind, ock::mf::ACL_MEMCPY_HOST_TO_DEVICE);
+    }
+}
+
+TEST_F(HybmDataOpHostRdmaTest, ReadFallsBackOnlyForRemainingRegisteredBuffers)
+{
+    class ReadTransport : public StandaloneTransportMock {
+    public:
+        ock::mf::Result RegisterMemoryRegion(const ock::mf::transport::TransportMemoryRegion &mr) noexcept override
+        {
+            swapSize = mr.size;
+            return BM_OK;
+        }
+        bool QueryHasRegistered(uint64_t addr, uint64_t) noexcept override
+        {
+            checked.push_back(addr);
+            return queryHasRegisteredResult;
+        }
+        uint64_t swapSize{};
+        std::vector<uint64_t> checked;
+    };
+    auto manager = std::make_shared<ReadTransport>();
+    dataOp_ = std::make_shared<ock::mf::HostDataOpRDMA>(rankId_, manager);
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    ASSERT_GT(manager->swapSize, 0U);
+    void *src[] = {reinterpret_cast<void *>(0x1000), reinterpret_cast<void *>(0x2000)};
+    void *dst[] = {reinterpret_cast<void *>(0x8000), reinterpret_cast<void *>(0x9000)};
+    const uint64_t sizes[] = {64, manager->swapSize + 1};
+    hybm_batch_copy_params params{src, dst, sizes, 2};
+    ock::mf::ExtOptions options{};
+    options.srcRankId = 1;
+    options.stream = reinterpret_cast<void *>(1);
+
+    manager->queryHasRegisteredResult = true;
+    ASSERT_EQ(dataOp_->BatchDataCopy(params, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE, options), BM_OK);
+    EXPECT_EQ(manager->checked, (std::vector<uint64_t>{reinterpret_cast<uint64_t>(dst[1])}));
+    EXPECT_EQ(manager->readRemoteAsyncCount, 2U);
+    EXPECT_EQ(manager->synchronizeCount, 2U);
+
+    manager->checked.clear();
+    manager->queryHasRegisteredResult = false;
+    EXPECT_EQ(dataOp_->BatchDataCopy(params, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE, options), BM_INVALID_PARAM);
+    EXPECT_EQ(manager->checked, (std::vector<uint64_t>{reinterpret_cast<uint64_t>(dst[1])}));
+    EXPECT_EQ(manager->readRemoteAsyncCount, 3U);
+}
+
+TEST_F(HybmDataOpHostRdmaTest, DirectWriteWaitsForSubmittedPrefixOnError)
+{
+    class FailSecondWrite : public StandaloneTransportMock {
+    public:
+        ock::mf::Result WriteRemoteAsync(uint32_t, uint64_t, uint64_t, uint64_t) noexcept override
+        {
+            return ++writeRemoteAsyncCount == 2 ? BM_ERROR : BM_OK;
+        }
+    };
+    auto manager = std::make_shared<FailSecondWrite>();
+    manager->queryHasRegisteredResult = true;
+    dataOp_ = std::make_shared<ock::mf::HostDataOpRDMA>(rankId_, manager);
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    void *src[] = {reinterpret_cast<void *>(0x1000), reinterpret_cast<void *>(0x2000)};
+    void *dst[] = {reinterpret_cast<void *>(0x8000), reinterpret_cast<void *>(0x9000)};
+    const uint64_t sizes[] = {64, 128};
+    hybm_batch_copy_params params{src, dst, sizes, 2};
+    ock::mf::ExtOptions options{};
+    options.destRankId = 1;
+    EXPECT_EQ(dataOp_->BatchDataCopy(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, options), BM_ERROR);
+    EXPECT_EQ(manager->writeRemoteAsyncCount, 2U);
+    EXPECT_EQ(manager->synchronizeCount, 1U);
+}
+
+TEST_F(HybmDataOpHostRdmaTest, StandaloneSwapBatchesTwoItemsPerCopy)
+{
+    auto manager = UseStandaloneTransport();
+    ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+    void *src[] = {reinterpret_cast<void *>(0x1000), reinterpret_cast<void *>(0x2000)};
+    void *dst[] = {reinterpret_cast<void *>(0x8000), reinterpret_cast<void *>(0x9000)};
+    const uint64_t sizes[] = {64, 128};
+    hybm_batch_copy_params params{src, dst, sizes, 2};
+    ock::mf::ExtOptions options{};
+    options.stream = reinterpret_cast<void *>(1);
+    options.destRankId = 1;
+    ASSERT_EQ(dataOp_->BatchDataCopy(params, HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST, options), BM_OK);
+    ASSERT_EQ(dataOp_->BatchDataCopy(params, HYBM_LOCAL_HOST_TO_GLOBAL_HOST, options), BM_OK);
+    EXPECT_EQ(manager->writeRemoteBatchAsyncCount, 0U);
+    EXPECT_EQ(manager->writeRemoteAsyncCount, 4U);
+    options.srcRankId = 1;
+    options.destRankId = 0;
+    ASSERT_EQ(dataOp_->BatchDataCopy(params, HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE, options), BM_OK);
+    ASSERT_EQ(dataOp_->BatchDataCopy(params, HYBM_GLOBAL_HOST_TO_LOCAL_HOST, options), BM_OK);
+    EXPECT_EQ(manager->readRemoteBatchAsyncCount, 0U);
+    EXPECT_EQ(manager->readRemoteAsyncCount, 4U);
+    EXPECT_EQ(manager->synchronizeCount, 4U);
+}
+
+TEST_F(HybmDataOpHostRdmaTest, RegisteredHostBatchesSplitSmallAndLargeIoInBothModes)
+{
+    void *src[] = {reinterpret_cast<void *>(0x1000), reinterpret_cast<void *>(0x8000)};
+    void *dst[] = {reinterpret_cast<void *>(0x100000), reinterpret_cast<void *>(0x200000)};
+    const uint64_t sizes[] = {64, 128 * 1024};
+    hybm_batch_copy_params params{src, dst, sizes, 2};
+
+    auto checkHostBatch = [&](const auto &manager) {
+        manager->queryHasRegisteredResult = true;
+        ASSERT_EQ(dataOp_->Initialize(), BM_OK);
+        ock::mf::ExtOptions options{};
+        options.destRankId = rankId_ + 1;
+        ASSERT_EQ(dataOp_->BatchDataCopy(params, HYBM_LOCAL_HOST_TO_GLOBAL_HOST, options), BM_OK);
+        EXPECT_EQ(manager->writeRemoteBatchAsyncCount, 1U);
+        EXPECT_EQ(manager->writeRemoteAsyncCount, 1U);
+        EXPECT_EQ(manager->writeSources, (std::vector<uint64_t>{reinterpret_cast<uint64_t>(src[1])}));
+        EXPECT_EQ(manager->synchronizeCount, 1U);
+
+        options.srcRankId = rankId_ + 1;
+        options.destRankId = rankId_;
+        ASSERT_EQ(dataOp_->BatchDataCopy(params, HYBM_GLOBAL_HOST_TO_LOCAL_HOST, options), BM_OK);
+        EXPECT_EQ(manager->readRemoteBatchAsyncCount, 1U);
+        EXPECT_EQ(manager->readRemoteAsyncCount, 1U);
+        EXPECT_EQ(manager->readDestinations, (std::vector<uint64_t>{reinterpret_cast<uint64_t>(dst[1])}));
+        EXPECT_EQ(manager->readBatchDescriptor.localAddrs, (std::vector<void *>{src[0]}));
+        EXPECT_EQ(manager->readBatchDescriptor.globalAddrs, (std::vector<void *>{dst[0]}));
+        EXPECT_EQ(manager->readBatchDescriptor.counts, (std::vector<uint64_t>{sizes[0]}));
+        EXPECT_EQ(manager->synchronizeCount, 2U);
+    };
+
+    {
+        SCOPED_TRACE("fusion");
+        checkHostBatch(transportManagerMock_);
+    }
+    SCOPED_TRACE("standalone");
+    checkHostBatch(UseStandaloneTransport());
 }

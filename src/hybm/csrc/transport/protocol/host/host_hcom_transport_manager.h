@@ -110,6 +110,15 @@ public:
 
     Result Synchronize(uint32_t rankId) override;
 
+protected:
+    enum class ReconnectMode { BACKGROUND, EXPLICIT };
+    Result OpenService(const TransportOptions &options, ReconnectMode reconnectMode);
+    Result ConnectHcomChannel(uint32_t rankId, const std::string &url);
+    void DisConnectHcomChannel(uint32_t rankId, Hcom_Channel ch);
+    virtual void HcomChannelDisconnected(uint32_t rankId, Hcom_Channel ch);
+    virtual bool PublishConnectedChannel(uint32_t rankId, Hcom_Channel ch, bool incoming);
+    Result UpdateRankMrInfos(const std::unordered_map<uint32_t, TransportRankPrepareInfo> &opt);
+
 private:
     Result InnerReadRemote(uint32_t rankId, uint64_t lAddr, uint64_t rAddr, uint64_t size);
 
@@ -189,19 +198,11 @@ private:
 
     static Result TransportRpcHcomOneSideDone(Service_Context ctx, uint64_t usrCtx);
 
-    Result ConnectHcomChannel(uint32_t rankId, const std::string &url);
-
-    void DisConnectHcomChannel(uint32_t rankId, Hcom_Channel ch);
-
-    void HcomChannelDisconnected(uint32_t rankId, Hcom_Channel ch);
-
     Result GetMemoryRegionByAddr(const uint32_t &rankId, const uint64_t &addr, HcomMemoryRegion &mr);
 
     // When an MR at the same address exists: same address and same size counts as a multi-entity replay and is
     // reused with the reference count incremented; otherwise it is reported as a range conflict.
     Result HandleExistingMemoryRegion(const TransportMemoryRegion &mr, const HcomMemoryRegion &info);
-
-    Result UpdateRankMrInfos(const std::unordered_map<uint32_t, TransportRankPrepareInfo> &opt);
 
     void StorePeerMemoryRegion(uint32_t rankId, const HcomMemoryRegion &mrInfo);
 
@@ -224,7 +225,7 @@ private:
 
     void SetHcomServiceConfig(Hcom_Service service);
 
-private:
+protected:
     hybm_data_op_type bmOptype_{};
     ReadWriteLock lock_;
     static thread_local HcomCounterStreamPtr stream_;
@@ -234,7 +235,7 @@ private:
     HcomRuntimeConfig runtimeConfig_{};
     uint32_t rankId_{UINT32_MAX};
     uint32_t rankCount_{0};
-    std::vector<std::mutex> mrMutex_;
+    mutable std::vector<std::mutex> mrMutex_;
     std::vector<std::set<HcomMemoryRegion>> mrs_;
     // MR reference count (keyed by addr): several entities register/deregister the same range, and the MR is
     // destroyed when the last referrer deregisters.
@@ -242,7 +243,7 @@ private:
     // service reference count: the hcom service is really destroyed only after all entities have closed it
     std::mutex openMutex_;
     uint32_t openRefCnt_{0};
-    std::vector<std::mutex> channelMutex_;
+    mutable std::vector<std::mutex> channelMutex_;
     std::vector<std::string> nics_;
     std::vector<Hcom_Channel> channels_;
     HcomReconnector reconnect_;

@@ -65,6 +65,7 @@ public:
 
     Result UpdateRankOptions(const HybmTransPrepareOptions &options) override;
 
+    static std::string FormatHostNic(const std::string &nic);
     const std::string &GetNic() const override;
 
     const TransportPrivateData GetPrivateData() const override;

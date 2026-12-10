@@ -20,6 +20,7 @@
 #include "hybm_stream_manager.h"
 #include "hybm_va_manager.h"
 #include "hcom_service_c_define.h"
+#include "standalone_host_rdma_transport_manager.h"
 #include "hybm_data_op_host_rdma.h"
 
 using namespace ock::mf;
@@ -31,6 +32,11 @@ constexpr uint64_t RDMA_SWAP_SPACE_SIZE = 1024 * 4ULL;
 constexpr uint64_t RDMA_SWAP_SPACE_SIZE = 1024;
 #endif
 } // namespace
+
+HostDataOpRDMA::HostDataOpRDMA(uint32_t rankId, transport::TransManagerPtr transportManager) noexcept
+    : rankId_(rankId), transportManager_(std::move(transportManager)),
+      standaloneTransport_(dynamic_cast<transport::host::StandaloneHostRdmaTransportManager *>(transportManager_.get()))
+{}
 
 Result HostDataOpRDMA::Initialize() noexcept
 {
@@ -134,6 +140,7 @@ Result HostDataOpRDMA::DataCopy(hybm_copy_params &params, hybm_data_copy_directi
                                 const ExtOptions &options) noexcept
 {
     BM_ASSERT_LOG_AND_RETURN(inited_, "inited_ = " << inited_, BM_NOT_INITIALIZED);
+    auto ioLock = standaloneTransport_ ? standaloneTransport_->LockForCopy() : std::shared_lock<std::shared_mutex>{};
     Result ret;
     auto transformRet = TryTransformVa(params.src, params.dest, direction);
     if (transformRet != BM_OK) {
@@ -378,65 +385,70 @@ Result HostDataOpRDMA::BatchDataCopy(hybm_batch_copy_params &params, hybm_data_c
                                      const ExtOptions &options) noexcept
 {
     BM_ASSERT_LOG_AND_RETURN(inited_, "inited_ = " << inited_, BM_NOT_INITIALIZED);
+    auto ioLock = standaloneTransport_ ? standaloneTransport_->LockForCopy() : std::shared_lock<std::shared_mutex>{};
     for (uint32_t i = 0; i < params.batchSize; i++) {
         auto transformRet = TryTransformVa(params.sources[i], params.destinations[i], direction);
         if (transformRet != BM_OK) {
             return transformRet;
         }
     }
-    Result ret = BM_OK;
+    auto ret = CopyTransformedBatch(params, direction, options);
+    if (ret != BM_OK && standaloneTransport_ != nullptr) {
+        // A later MR lookup can fail after earlier requests have been posted on this thread.
+        transportManager_->Synchronize(rankId_);
+    }
+    return ret;
+}
+
+Result HostDataOpRDMA::CopyTransformedBatch(const hybm_batch_copy_params &params, hybm_data_copy_direction direction,
+                                            const ExtOptions &options) noexcept
+{
+    Result ret;
     switch (direction) {
-        case HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST: {
-            TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_LD_TO_GH);
-            ret = BatchCopyLD2GH(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
-            TP_TRACE_END(TP_HYBM_HOST_RDMA_LD_TO_GH, ret);
-            break;
-        }
+        case HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST:
         case HYBM_LOCAL_DEVICE_TO_GLOBAL_DEVICE: {
-            // With peermem, hcom can write to peer HBM directly — check if local MR is registered,
-            // if so write directly (no swap); otherwise fall through to LD2GH swap path.
             TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_LD_TO_GH);
-            ret = BatchCopyLD2GD(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
+            if (direction == HYBM_LOCAL_DEVICE_TO_GLOBAL_HOST) {
+                ret = BatchCopyLD2GH(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
+            } else {
+                ret = BatchCopyLD2GD(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
+            }
             TP_TRACE_END(TP_HYBM_HOST_RDMA_LD_TO_GH, ret);
-            break;
+            return ret;
         }
-        case HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE: {
-            TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_BATCH_GH_TO_LD);
-            ret = BatchCopyGH2LD(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
-            TP_TRACE_END(TP_HYBM_HOST_RDMA_BATCH_GH_TO_LD, ret);
-            break;
-        }
+        case HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE:
         case HYBM_GLOBAL_DEVICE_TO_LOCAL_DEVICE: {
-            // With peermem, hcom can read from peer HBM directly — check if local MR is registered,
-            // if so read directly (no swap); otherwise fall through to GH2LD swap path.
             TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_BATCH_GH_TO_LD);
-            ret = BatchCopyGD2LD(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
+            if (direction == HYBM_GLOBAL_HOST_TO_LOCAL_DEVICE) {
+                ret = BatchCopyGH2LD(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
+            } else {
+                ret = BatchCopyGD2LD(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
+            }
             TP_TRACE_END(TP_HYBM_HOST_RDMA_BATCH_GH_TO_LD, ret);
-            break;
+            return ret;
         }
         case HYBM_LOCAL_HOST_TO_GLOBAL_HOST: {
             TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_LH_TO_GH);
             ret = BatchCopyLH2GH(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
             TP_TRACE_END(TP_HYBM_HOST_RDMA_LH_TO_GH, ret);
-            break;
+            return ret;
         }
         case HYBM_GLOBAL_HOST_TO_LOCAL_HOST: {
             TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_BATCH_GH_TO_LH);
             ret = BatchCopyGH2LH(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
             TP_TRACE_END(TP_HYBM_HOST_RDMA_BATCH_GH_TO_LH, ret);
-            break;
+            return ret;
         }
         case HYBM_GLOBAL_HOST_TO_GLOBAL_HOST: {
             TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_BATCH_GH_TO_GH);
             ret = BatchCopyGH2GH(params.destinations, params.sources, params.dataSizes, params.batchSize, options);
             TP_TRACE_END(TP_HYBM_HOST_RDMA_BATCH_GH_TO_GH, ret);
-            break;
+            return ret;
         }
         default:
             BM_LOG_ERROR("data copy invalid direction: " << direction);
-            ret = BM_INVALID_PARAM;
+            return BM_INVALID_PARAM;
     }
-    return ret;
 }
 
 Result HostDataOpRDMA::BatchCopyLD2LH(void **hostAddrs, void **deviceAddrs, const uint64_t *counts, uint32_t batchSize,
@@ -588,42 +600,47 @@ Result HostDataOpRDMA::BatchWriteLD2RH(uint32_t rmtRankId, CopyDescriptor &rmtCo
             return ret;
         }
 
-        Result errorCode = BM_OK;
-        for (size_t i = batchOffset; i < batchEnd; ++i) {
-            auto globalAddr = rmtCopyDescriptor.globalAddrs[i];
-            auto tmpAddr = tmpRdmaAddrs[i - batchOffset];
-            auto count = rmtCopyDescriptor.counts[i];
-            ret = transportManager_->WriteRemoteAsync(rmtRankId, (uint64_t)tmpAddr, (uint64_t)globalAddr, count);
-            if (ret != BM_OK) {
-                errorCode = ret;
-                BM_LOG_ERROR("Failed to copy swap memory to remote host memory ret: "
-                             << ret << " localRankId:" << rankId_ << " remoteRankId:" << rmtRankId);
-                break;
-            }
-        }
-        ret = transportManager_->Synchronize(rmtRankId);
-        if (ret != 0) {
-            BM_LOG_ERROR("Failed to sync read remote ret: " << ret);
+        ret = InnerBatchWriteLH2RH(rmtCopyDescriptor, tmpOptions, batchOffset, batchEnd, tmpRdmaAddrs);
+        if (ret != BM_OK) {
             return ret;
-        }
-        if (errorCode != BM_OK) {
-            return errorCode;
         }
         batchOffset = batchEnd;
     }
     return ret;
 }
 
+Result HostDataOpRDMA::BatchReadRH2LDWithoutSwap(CopyDescriptor &descriptor, size_t offset, const ExtOptions &options,
+                                                 Result swapRet) noexcept
+{
+    if (standaloneTransport_ == nullptr) {
+        BM_LOG_ERROR("Host RDMA read swap unavailable, peer=" << options.srcRankId << " offset=" << offset
+                                                              << " swap size=" << rdmaSwapSpaceSize_
+                                                              << " ret=" << swapRet);
+        return swapRet;
+    }
+    for (size_t i = offset; i < descriptor.counts.size(); ++i) {
+        if (!transportManager_->QueryHasRegistered(reinterpret_cast<uint64_t>(descriptor.localAddrs[i]),
+                                                   descriptor.counts[i])) {
+            BM_LOG_ERROR("Host RDMA read swap unavailable and HBM not registered, peer="
+                         << options.srcRankId << " index=" << i << " ret=" << swapRet);
+            return swapRet;
+        }
+    }
+    BM_LOG_DEBUG("Host RDMA read using registered HBM, peer=" << options.srcRankId << " offset=" << offset
+                                                              << " swap error=" << swapRet);
+    return InnerBatchReadRH2LH(descriptor, options, offset, descriptor.counts.size(),
+                               descriptor.localAddrs.data() + offset);
+}
+
 Result HostDataOpRDMA::BatchReadRH2LD(uint32_t rmtRankId, CopyDescriptor &rmtCopyDescriptor,
                                       const ExtOptions &options) noexcept
 {
-    if (rdmaSwapSpaceSize_ == 0) {
-        BM_LOG_ERROR("Swap space is disabled, cannot batch read from remote host");
-        return BM_ERROR;
-    }
-    Result ret = BM_OK;
     ExtOptions tmpOptions = options;
     tmpOptions.srcRankId = rmtRankId;
+    if (rdmaSwapSpaceSize_ == 0) {
+        return BatchReadRH2LDWithoutSwap(rmtCopyDescriptor, 0, tmpOptions, BM_ERROR);
+    }
+    Result ret = BM_OK;
     size_t batchSize = rmtCopyDescriptor.counts.size();
     std::unique_ptr<uint64_t[]> ptr(new (std::nothrow) uint64_t[batchSize * 3]);
     BM_ASSERT_LOG_AND_RETURN(ptr != nullptr, "ptr is nullptr", BM_MALLOC_FAILED);
@@ -637,17 +654,12 @@ Result HostDataOpRDMA::BatchReadRH2LD(uint32_t rmtRankId, CopyDescriptor &rmtCop
             ++batchEnd;
         }
         if (currentBatchDataSize == 0) {
-            BM_LOG_ERROR("Single count exceeds HBM_SWAP_SPACE_SIZE: " << rmtCopyDescriptor.counts[batchOffset] << " > "
-                                                                      << rdmaSwapSpaceSize_);
-            ret = BM_INVALID_PARAM;
-            break;
+            return BatchReadRH2LDWithoutSwap(rmtCopyDescriptor, batchOffset, tmpOptions, BM_INVALID_PARAM);
         }
         auto tmpRdmaMemory = rdmaSwapMemoryAllocator_->Allocate(currentBatchDataSize);
         void *tmpHost = tmpRdmaMemory.Address();
         if (tmpHost == nullptr) {
-            BM_LOG_ERROR("Failed to malloc swap length: " << currentBatchDataSize);
-            ret = BM_MALLOC_FAILED;
-            break;
+            return BatchReadRH2LDWithoutSwap(rmtCopyDescriptor, batchOffset, tmpOptions, BM_MALLOC_FAILED);
         }
         size_t currentBatchSize = batchEnd - batchOffset;
         void **tmpRdmaAddrs = reinterpret_cast<void **>(ptr.get());
@@ -660,30 +672,13 @@ Result HostDataOpRDMA::BatchReadRH2LD(uint32_t rmtRankId, CopyDescriptor &rmtCop
             tmpCounts[i - batchOffset] = rmtCopyDescriptor.counts[i];
             offset += rmtCopyDescriptor.counts[i];
         }
-        Result errorCode = BM_OK;
-        for (size_t i = batchOffset; i < batchEnd; ++i) {
-            auto globalAddr = rmtCopyDescriptor.globalAddrs[i];
-            auto tmpAddr = tmpRdmaAddrs[i - batchOffset];
-            auto count = rmtCopyDescriptor.counts[i];
-            ret = transportManager_->ReadRemoteAsync(rmtRankId, (uint64_t)tmpAddr, (uint64_t)globalAddr, count);
-            if (ret != BM_OK) {
-                errorCode = ret;
-                BM_LOG_ERROR("Failed to copy swap memory to remote host memory ret: "
-                             << ret << " localRankId:" << rankId_ << " remoteRankId:" << rmtRankId);
-                break;
-            }
-        }
-        ret = transportManager_->Synchronize(rmtRankId);
-        if (ret != 0) {
-            BM_LOG_ERROR("Failed to sync read remote ret: " << ret);
+        ret = InnerBatchReadRH2LH(rmtCopyDescriptor, tmpOptions, batchOffset, batchEnd, tmpRdmaAddrs);
+        if (ret != BM_OK) {
             return ret;
-        }
-        if (errorCode != 0) {
-            return errorCode;
         }
         ret = BatchCopyLH2LD((void **)tmplocalAddrs, (void **)tmpRdmaAddrs, tmpCounts, currentBatchSize, tmpOptions);
         if (ret != 0) {
-            BM_LOG_ERROR("Failed to copy local device to swap memory: " << ret);
+            BM_LOG_ERROR("Failed to copy swap memory to local device, ret: " << ret);
             break;
         }
         batchOffset = batchEnd;
@@ -884,15 +879,23 @@ Result HostDataOpRDMA::BatchCopyGH2LD(void **destinations, void **sources, const
     ExtOptions tmpOptions = options;
     std::unordered_map<uint32_t, CopyDescriptor> registered{};
     std::unordered_map<uint32_t, CopyDescriptor> localed{};
-    std::unordered_map<uint32_t, CopyDescriptor> notRegistered{};
-    ClassifyDataAddr(sources, destinations, counts, batchSize, registered, localed, notRegistered, options.srcRankId);
+    std::unordered_map<uint32_t, CopyDescriptor> swapReads{};
+    if (standaloneTransport_ != nullptr && options.srcRankId != rankId_ && batchSize != 0) {
+        // Keep the remote batch in order. Check HBM registration only if swap is unavailable.
+        auto &batch = swapReads[options.srcRankId];
+        batch.localAddrs.assign(destinations, destinations + batchSize);
+        batch.globalAddrs.assign(sources, sources + batchSize);
+        batch.counts.assign(counts, counts + batchSize);
+    } else {
+        ClassifyDataAddr(sources, destinations, counts, batchSize, registered, localed, swapReads, options.srcRankId);
+    }
 
     for (auto &it : localed) {
         tmpOptions.srcRankId = it.first;
         ret = BatchCopyLH2LD(it.second.localAddrs.data(), it.second.globalAddrs.data(), it.second.counts.data(),
                              it.second.counts.size(), tmpOptions);
         if (ret != BM_OK) {
-            BM_LOG_ERROR("Failed to write local device to local host ret: " << ret);
+            BM_LOG_ERROR("Failed to copy local host to local device ret: " << ret);
             return ret;
         }
     }
@@ -907,7 +910,7 @@ Result HostDataOpRDMA::BatchCopyGH2LD(void **destinations, void **sources, const
         }
     }
 
-    for (auto &it : notRegistered) {
+    for (auto &it : swapReads) {
         ret = BatchReadRH2LD(it.first, it.second, options);
         if (ret != BM_OK) {
             BM_LOG_ERROR("Failed to read remote host to local device, ret: " << ret << " localRankId: " << rankId_
@@ -1032,13 +1035,13 @@ Result HostDataOpRDMA::InnerBatchWriteLH2RH(const CopyDescriptor &rmtCopyDescrip
         auto globalAddr = rmtCopyDescriptor.globalAddrs[i];
         auto tmpAddr = tmpRdmaAddrs[i - batchOffset];
         auto count = rmtCopyDescriptor.counts[i];
-        TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_READ_REMOTE_ASYNC_SUBMIT);
+        TP_TRACE_BEGIN(TP_HYBM_HOST_RDMA_WRITE_REMOTE_ASYNC_SUBMIT);
         ret = transportManager_->WriteRemoteAsync(options.destRankId, (uint64_t)tmpAddr, (uint64_t)globalAddr, count);
-        TP_TRACE_END(TP_HYBM_HOST_RDMA_READ_REMOTE_ASYNC_SUBMIT, ret);
+        TP_TRACE_END(TP_HYBM_HOST_RDMA_WRITE_REMOTE_ASYNC_SUBMIT, ret);
         if (ret != BM_OK) {
             errorCode = ret;
-            BM_LOG_ERROR("Failed to Call ReadRemoteAsync ret: " << ret << " localRankId:" << rankId_
-                                                                << " remoteRankId:" << options.srcRankId);
+            BM_LOG_ERROR("Failed to call WriteRemoteAsync ret: " << ret << " localRankId:" << rankId_
+                                                                 << " remoteRankId:" << options.destRankId);
             break;
         }
     }

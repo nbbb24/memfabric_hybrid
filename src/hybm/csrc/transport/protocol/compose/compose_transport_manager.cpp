@@ -20,6 +20,7 @@
 #include "hybm_def.h"
 #include "hybm_logger.h"
 #include "host_hcom_transport_manager.h"
+#include "standalone_host_rdma_transport_manager.h"
 #include "host_urma_transport_manager.h"
 #include "device_rdma_transport_manager.h"
 #include "device_rdma_aicpu_transport_manager.h"
@@ -101,7 +102,9 @@ Result ComposeTransportManager::OpenHostTransport(const TransportOptions &option
     // several store groups of the same process at the same time (the multi-connection replay case), and
     // independent instances get naturally disjoint bind ports via basePort + rankId.
     std::shared_ptr<TransportManager> transportManager;
-    if (IsLocalUrma(options)) {
+    if (options.isProxy) {
+        transportManager = std::make_shared<host::StandaloneHostRdmaTransportManager>();
+    } else if (IsLocalUrma(options)) {
         transportManager = std::make_shared<host::HostUrmaTransportManager>();
     } else {
         transportManager = std::make_shared<host::HcomTransportManager>();
@@ -242,7 +245,7 @@ Result ComposeTransportManager::OpenDevice(const TransportOptions &options)
             CloseDevice();
             return BM_ERROR;
         }
-        ss << HOST_TRANSPORT_TYPE << hostTransportManager->GetNic() << NIC_DELIMITER;
+        ss << FormatHostNic(hostTransportManager->GetNic());
     }
     if ((options_.protocol & DEVICE_PROTOCOL) != 0U) {
         bool foundDevice = false;
@@ -583,6 +586,11 @@ uint32_t ComposeTransportManager::FilterUnreachableLayers(uint32_t rankId, uint3
         opTypes &= ~static_cast<uint32_t>(HYBM_DOP_TYPE_HOST_SHM);
     }
     return opTypes;
+}
+
+std::string ComposeTransportManager::FormatHostNic(const std::string &nic)
+{
+    return HOST_TRANSPORT_TYPE + nic + NIC_DELIMITER;
 }
 
 const std::string &ComposeTransportManager::GetNic() const

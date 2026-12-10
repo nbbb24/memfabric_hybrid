@@ -50,9 +50,8 @@ Result HybmConnBasedSegment::ValidateOptions() noexcept
         return BM_INVALID_PARAM;
     }
 
-    constexpr uint32_t deviceInterMask = HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK;
-    const uint32_t deviceInter = options_.dataOpType & deviceInterMask;
-    const bool hostCombo = (options_.dataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U && deviceInter != 0U;
+    const uint32_t standaloneTransport = options_.dataOpType & HYBM_DOP_TYPE_STANDALONE_TRANSPORT_MASK;
+    const bool hostCombo = (options_.dataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U && standaloneTransport != 0U;
     if (hostCombo && ((options_.clusterRole == HYBM_CLUSTER_ROLE_PROVIDER && options_.size == 0U) ||
                       (options_.clusterRole == HYBM_CLUSTER_ROLE_PROXY && options_.size > 0U))) {
         BM_LOG_ERROR("cluster role conflicts with provider memory size, clusterRole:" << options_.clusterRole
@@ -61,8 +60,8 @@ Result HybmConnBasedSegment::ValidateOptions() noexcept
     }
     clusterRole_ = !hostCombo ? HYBM_CLUSTER_ROLE_DEFAULT : ResolveHostComboRole(options_.clusterRole, options_.size);
     if (clusterRole_ != HYBM_CLUSTER_ROLE_DEFAULT) {
-        if ((deviceInter & (deviceInter - 1U)) != 0U) {
-            BM_LOG_ERROR("HOST_SHM can only pair with one device transport, dataOpType=" << options_.dataOpType);
+        if ((standaloneTransport & (standaloneTransport - 1U)) != 0U) {
+            BM_LOG_ERROR("HOST_SHM can only pair with one network transport, dataOpType=" << options_.dataOpType);
             return BM_INVALID_PARAM;
         }
         if (!IsIdentityValid(options_.identity)) {

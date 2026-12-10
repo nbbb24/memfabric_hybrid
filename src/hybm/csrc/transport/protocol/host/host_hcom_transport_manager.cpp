@@ -136,6 +136,11 @@ static void CopyHcomOneSideKey(const TransportMemoryKey &from, OneSideKey &to)
 
 Result HcomTransportManager::OpenDevice(const TransportOptions &options)
 {
+    return OpenService(options, ReconnectMode::BACKGROUND);
+}
+
+Result HcomTransportManager::OpenService(const TransportOptions &options, ReconnectMode reconnectMode)
+{
     std::lock_guard<std::mutex> openLock(openMutex_);
     // per-instance double-open protection (the normal flow already guarantees one open per instance in compose)
     if (rpcService_ != 0) {
@@ -158,11 +163,14 @@ Result HcomTransportManager::OpenDevice(const TransportOptions &options)
     DlHcomApi::SetExternalLogger(HcomExternalLoggerAdapter);
     tlsConfig_ = options.tlsOption;
     enumProtocolType_ = HostHcomHelper::HybmDopTransHcomProtocol(options.protocol, options.nic);
-    ret = reconnect_.Start([this](uint32_t rankId, const std::string &nic) { return ConnectHcomChannel(rankId, nic); });
-    if (ret != BM_OK) {
-        BM_LOG_ERROR("start reconnect service failed: " << ret);
-        ReleaseSlot();
-        return ret;
+    if (reconnectMode == ReconnectMode::BACKGROUND) {
+        ret = reconnect_.Start(
+            [this](uint32_t rankId, const std::string &nic) { return ConnectHcomChannel(rankId, nic); });
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("start reconnect service failed: " << ret);
+            ReleaseSlot();
+            return ret;
+        }
     }
     ret = StartHcomServiceWithPortRetry();
     if (ret != BM_OK) {
@@ -747,7 +755,7 @@ Result HcomTransportManager::ReadRemoteAsync(uint32_t rankId, uint64_t lAddr, ui
                              BM_INVALID_PARAM);
     Hcom_Channel channel = channels_[rankId];
     if (channel == 0) {
-        BM_LOG_WARN("Unable to write remote, rankId: " << rankId << " is not connect");
+        BM_LOG_WARN("Unable to read remote, rankId: " << rankId << " is not connected");
         return BM_NOT_CONNECTED;
     }
     Channel_OneSideRequest req;
@@ -1115,11 +1123,14 @@ Result HcomTransportManager::OnNewEndPoint(Hcom_Channel newCh, const char *payLo
                                                          << " payLoad: " << logPayLoad);
         return BM_ERROR;
     }
-    std::unique_lock<std::mutex> locker{channelMutex_[rankId]};
-    channels_[rankId] = newCh;
-    locker.unlock();
+    return PublishConnectedChannel(rankId, newCh, true) ? BM_OK : BM_NOT_CONNECTED;
+}
 
-    return BM_OK;
+bool HcomTransportManager::PublishConnectedChannel(uint32_t rankId, Hcom_Channel ch, bool)
+{
+    std::lock_guard<std::mutex> lock(channelMutex_[rankId]);
+    channels_[rankId] = ch;
+    return true;
 }
 
 Result HcomTransportManager::OnEndPointBroken(Hcom_Channel ch, const char *payLoad)
@@ -1193,9 +1204,14 @@ Result HcomTransportManager::ConnectHcomChannel(uint32_t rankId, const std::stri
             return BM_DL_FUNCTION_FAILED;
         }
     } while (0);
-    std::unique_lock<std::mutex> lock(channelMutex_[rankId]);
-    channels_[rankId] = channel;
-    lock.unlock();
+    if (!PublishConnectedChannel(rankId, channel, false)) {
+        if (channel != 0) {
+            DisConnectHcomChannel(rankId, channel);
+        }
+        BM_LOG_ERROR("HCOM channel broke during connect, rank=" << rankId);
+        TP_TRACE_END(TP_SMEM_GROUP_HCOM_CONNECT_CH, 1);
+        return BM_NOT_CONNECTED;
+    }
 
     BM_LOG_DEBUG("Success to connect to hcom service rankId: " << rankId << " url: " << url
                                                                << " channel: " << (void *)channel);

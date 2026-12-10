@@ -18,6 +18,7 @@
 #include "compose_transport_manager.h"
 #include "vendor/vendor_api.h"
 #undef private
+#include "standalone_host_rdma_transport_manager.h"
 
 using namespace ock::mf;
 
@@ -620,7 +621,8 @@ TEST(ComposeTransportManagerTest, GetHostPrepareOptionsExtractsHostInfo)
 
     HybmTransPrepareOptions inOpts{};
     TransportRankPrepareInfo info{};
-    info.nic = "host#eth0;device#dev0;";
+    info.nic = ComposeTransportManager::FormatHostNic("tcp://192.0.2.1:2048") + "device#dev0;";
+    EXPECT_EQ(info.nic, "host#tcp://192.0.2.1:2048;device#dev0;");
     TransportMemoryKey key{};
     info.memKeys.emplace_back(key);
     inOpts.options.emplace(0U, info); // 远端 rankId
@@ -631,7 +633,7 @@ TEST(ComposeTransportManagerTest, GetHostPrepareOptionsExtractsHostInfo)
     ASSERT_EQ(hostOpts.options.size(), 1u);
     auto it = hostOpts.options.begin();
     EXPECT_EQ(it->first, 0U);
-    EXPECT_EQ(it->second.nic, "eth0"); // 去掉 "host#" 前缀
+    EXPECT_EQ(it->second.nic, "tcp://192.0.2.1:2048");
     EXPECT_EQ(it->second.memKeys.size(), 1u);
 }
 
@@ -1975,4 +1977,27 @@ TEST(ComposeTransportManagerTest, GetConnectedProtocols_UnknownRank_ReturnsEmpty
     auto tag = std::make_shared<FakeTagInfo>(0U);
     ComposeTransportManager mgr(tag);
     EXPECT_TRUE(mgr.GetConnectedProtocols(99).empty());
+}
+
+TEST(ComposeTransportManagerTest, HostRdmaProxyAndFusionSelectDifferentTransports)
+{
+    auto tag = MakeRankOpTag(HYBM_DOP_TYPE_HOST_RDMA);
+    TransportOptions options{};
+    options.rankCount = 2;
+    options.protocol = HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_HOST_RDMA;
+    options.isProxy = true;
+    ComposeTransportManager standalone(tag);
+    EXPECT_EQ(standalone.OpenHostTransport(options), BM_INVALID_PARAM);
+    EXPECT_EQ(standalone.transports_.count(COMPOSE_HOST_PROTOCOLS), 1U);
+    EXPECT_NE(std::dynamic_pointer_cast<host::StandaloneHostRdmaTransportManager>(
+                  standalone.GetTransport(HYBM_DOP_TYPE_HOST_RDMA)),
+              nullptr);
+
+    options.protocol = HYBM_DOP_TYPE_HOST_RDMA;
+    options.isProxy = false;
+    ComposeTransportManager fusion(tag);
+    EXPECT_EQ(fusion.OpenHostTransport(options), BM_INVALID_PARAM);
+    auto transport = fusion.GetTransport(HYBM_DOP_TYPE_HOST_RDMA);
+    ASSERT_NE(transport, nullptr);
+    EXPECT_EQ(std::dynamic_pointer_cast<host::StandaloneHostRdmaTransportManager>(transport), nullptr);
 }

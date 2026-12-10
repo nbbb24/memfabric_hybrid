@@ -29,6 +29,7 @@
 #include "hybm_ex_info_transfer.h"
 #include "device_rdma_transport_manager.h"
 #include "rdma_provider_control_server.h"
+#include "host_rdma_provider_service.h"
 #include "rdma_proxy_transport_manager.h"
 #include "provider_service.h"
 #include "urma_provider_control_server.h"
@@ -214,10 +215,7 @@ int32_t MemEntityDefault::ReserveMemorySpace(uint64_t address) noexcept
             }
             if (!providerServer_->RegisterMemory(conn->GetHostShmBase(), conn->GetHostShmSize(),
                                                  conn->GetProviderGvaBase(options_.rankId), options_.rankId)) {
-                providerServer_->Stop();
-                if (providerServer_->CleanupComplete()) {
-                    UnReserveMemorySpace();
-                }
+                UnReserveMemorySpace();
                 BM_LOG_ERROR("provider register memory failed.");
                 return BM_ERROR;
             }
@@ -420,7 +418,7 @@ int32_t MemEntityDefault::FreeLocalMemory(hybm_mem_slice_t slice, uint32_t flags
         if (ret != BM_OK) {
             BM_LOG_ERROR("UnregisterMemoryRegion failed, please check input slice.");
             if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U &&
-                (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_URMA) != 0U) {
+                (options_.bmDataOpType & (HYBM_DOP_TYPE_DEVICE_URMA | HYBM_DOP_TYPE_HOST_RDMA)) != 0U) {
                 return ret;
             }
         }
@@ -633,6 +631,33 @@ int32_t MemEntityDefault::ExportEntityExchangeInfo(ExchangeInfoWriter &desc, uin
     return BM_OK;
 }
 
+int32_t MemEntityDefault::ResolveSliceTransportKey(const MemSlicePtr &realSlice, bool hasSliceTransport,
+                                                   SliceExportTransportKey &transportKey) const noexcept
+{
+    if (hasSliceTransport) {
+        if (realSlice->size_ > 0) {
+            auto ret = transportManager_->QueryMemoryKey(realSlice->vAddress_, transportKey.key);
+            if (ret != 0) {
+                BM_LOG_WARN("query memory key failed, export zero key. addr: 0x" << std::hex << realSlice->vAddress_
+                                                                                 << std::dec << ", ret: " << ret);
+                transportKey.key = {};
+            } else {
+                const uint64_t sliceGva = realSlice->gva_;
+                if (sliceGva != 0) {
+                    // trans scene: the slice already holds the paired GVA, so overwrite the address inside the key
+                    // directly. A peer-side reverse HVA lookup would otherwise yield an "owner GVA" differing from
+                    // the local rebuilt GVA sent by the data plane. Non-trans segments have gva_ == 0, a no-op there.
+                    transportManager_->UpdateMemoryKey(transportKey.key,
+                                                       reinterpret_cast<void *>(static_cast<uintptr_t>(sliceGva)));
+                }
+            }
+        }
+    } else if (providerServer_ != nullptr && realSlice->gva_ != 0 && realSlice->size_ > 0) {
+        return providerServer_->ExportMemoryKey(transportKey.key);
+    }
+    return BM_OK;
+}
+
 // sliceExchangeInfo = segmentInfo + transportInfo
 int32_t MemEntityDefault::ExportSliceExchangeInfo(hybm_mem_slice_t slice, ExchangeInfoWriter &desc,
                                                   uint32_t flags) noexcept
@@ -676,24 +701,12 @@ int32_t MemEntityDefault::ExportSliceExchangeInfo(hybm_mem_slice_t slice, Exchan
     }
 
     SliceExportTransportKey transportKey{exportMagic, options_.rankId, realSlice->gva_};
-    if (transportManager_ != nullptr && !(options_.bmDataOpType & HYBM_DOP_TYPE_AIV_SDMA)) {
-        if (realSlice->size_ > 0) {
-            ret = transportManager_->QueryMemoryKey(realSlice->vAddress_, transportKey.key);
-            if (ret != 0) {
-                BM_LOG_WARN("query memory key failed, export zero key. addr: 0x" << std::hex << realSlice->vAddress_
-                                                                                 << std::dec << ", ret: " << ret);
-                transportKey.key = {};
-            } else {
-                const uint64_t sliceGva = realSlice->gva_;
-                if (sliceGva != 0) {
-                    // trans scene: the slice already holds the paired GVA, so overwrite the address inside the key
-                    // directly. A peer-side reverse HVA lookup would otherwise yield an "owner GVA" differing from
-                    // the local rebuilt GVA sent by the data plane. Non-trans segments have gva_ == 0, a no-op there.
-                    transportManager_->UpdateMemoryKey(transportKey.key,
-                                                       reinterpret_cast<void *>(static_cast<uintptr_t>(sliceGva)));
-                }
-            }
-        }
+    const bool hasSliceTransport = transportManager_ != nullptr && !(options_.bmDataOpType & HYBM_DOP_TYPE_AIV_SDMA);
+    ret = ResolveSliceTransportKey(realSlice, hasSliceTransport, transportKey);
+    if (ret != BM_OK) {
+        return ret;
+    }
+    if (hasSliceTransport || !transportKey.key.Empty()) {
         ret = AppendSliceTransportKey(desc, transportKey);
         if (ret != 0) {
             BM_LOG_ERROR("append transport key failed: " << ret);
@@ -793,6 +806,34 @@ int32_t MemEntityDefault::ImportForSegment(const ExchangeInfoReader desc[], uint
     return BM_OK;
 }
 
+int32_t MemEntityDefault::PrepareDeviceProviderLinks(const HybmConnBasedSegment &connSegment)
+{
+    transport::HybmTransPrepareOptions prepareOptions;
+    for (const auto &item : connSegment.GetImportedProviders()) {
+        if (item.first == connSegment.GetLocalProviderRank()) {
+            continue;
+        }
+        auto rankIt = importedRanks_.find(item.first);
+        if (rankIt == importedRanks_.end() || rankIt->second.nic[0] == '\0') {
+            BM_LOG_ERROR("provider entity or control URL missing, providerRank:" << item.first);
+            return BM_NOT_INITIALIZED;
+        }
+        transport::TransportRankPrepareInfo info;
+        info.isProvider = true;
+        info.providerControlUrl = std::string(rankIt->second.nic);
+        info.providerGvaBase = connSegment.GetProviderGvaBase(item.first);
+        prepareOptions.options[item.first] = std::move(info);
+    }
+    if (!prepareOptions.options.empty()) {
+        auto ret = transportManager_->Prepare(prepareOptions);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("prepare proxy links failed: " << ret);
+            return ret;
+        }
+    }
+    return BM_OK;
+}
+
 int32_t MemEntityDefault::ImportSliceExchangeInfo(const ExchangeInfoReader desc[], uint32_t count, void *addresses[],
                                                   uint32_t flags) noexcept
 {
@@ -822,29 +863,11 @@ int32_t MemEntityDefault::ImportSliceExchangeInfo(const ExchangeInfoReader desc[
     }
 
     auto connSegment = std::dynamic_pointer_cast<HybmConnBasedSegment>(dramSegment_);
-    if (connSegment != nullptr && connSegment->IsHostProxy() && transportManager_ != nullptr) {
-        transport::HybmTransPrepareOptions prepareOptions;
-        for (const auto &item : connSegment->GetImportedProviders()) {
-            if (item.first == connSegment->GetLocalProviderRank()) {
-                continue;
-            }
-            auto rankIt = importedRanks_.find(item.first);
-            if (rankIt == importedRanks_.end() || rankIt->second.nic[0] == '\0') {
-                BM_LOG_ERROR("provider entity or control URL missing, providerRank:" << item.first);
-                return BM_NOT_INITIALIZED;
-            }
-            transport::TransportRankPrepareInfo info;
-            info.isProvider = true;
-            info.providerControlUrl = std::string(rankIt->second.nic);
-            info.providerGvaBase = connSegment->GetProviderGvaBase(item.first);
-            prepareOptions.options[item.first] = std::move(info);
-        }
-        if (!prepareOptions.options.empty()) {
-            ret = transportManager_->Prepare(prepareOptions);
-            if (ret != BM_OK) {
-                BM_LOG_ERROR("prepare proxy links failed: " << ret);
-                return ret;
-            }
+    if (connSegment != nullptr && connSegment->IsHostProxy() && transportManager_ != nullptr &&
+        (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK) != 0U) {
+        ret = PrepareDeviceProviderLinks(*connSegment);
+        if (ret != BM_OK) {
+            return ret;
         }
     }
 
@@ -927,6 +950,16 @@ int32_t MemEntityDefault::ConnectTransport(const uint32_t *ranks, uint32_t count
     return BM_OK;
 }
 
+bool MemEntityDefault::CanPrepareTransportPeer(const EntityExportInfo &peer) const noexcept
+{
+    if (peer.nic[0] == '\0') {
+        return false;
+    }
+    const bool deviceProxy = options_.clusterRole == HYBM_CLUSTER_ROLE_PROXY &&
+                             (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK) != 0U;
+    return !deviceProxy || peer.phyDevId == LocalPhyDevId();
+}
+
 int32_t MemEntityDefault::ImportForTransportManager()
 {
     if (transportManager_ == nullptr || (options_.bmDataOpType & HYBM_DOP_TYPE_AIV_SDMA)) {
@@ -937,13 +970,7 @@ int32_t MemEntityDefault::ImportForTransportManager()
     transport::HybmTransPrepareOptions prepareOptions;
     for (const auto &item : importedRanks_) {
         auto &info = item.second;
-        // Peers without a transport (e.g. a bare provider that only owns shared memory) export an empty nic;
-        // they cannot be connected over the network and must be skipped.
-        if (info.nic[0] == '\0') {
-            continue;
-        }
-        // A proxy only connects (device RDMA) to peers on the same node-unique phyDevId.
-        if (options_.clusterRole == HYBM_CLUSTER_ROLE_PROXY && info.phyDevId != LocalPhyDevId()) {
+        if (!CanPrepareTransportPeer(info)) {
             continue;
         }
         transport::TransportRankPrepareInfo prepareInfo;
@@ -1459,17 +1486,15 @@ int MemEntityDefault::CheckOptions(const hybm_options *options) noexcept
         return BM_INVALID_PARAM;
     }
 
-    constexpr uint32_t deviceNetworkProtocolMask = HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK;
-    const uint32_t enabledDeviceNetworkProtocols = options->bmDataOpType & deviceNetworkProtocolMask;
-    // 只允许启用一种协议
-    if (enabledDeviceNetworkProtocols != 0U &&
-        (enabledDeviceNetworkProtocols & (enabledDeviceNetworkProtocols - 1U)) != 0U) {
-        BM_LOG_ERROR("device network protocols conflict: rankId=" << options->rankId
-                                                                  << " bmDataOpType=" << options->bmDataOpType);
+    const bool hasHostShm = (options->bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U;
+    const auto networkMask = hasHostShm ? HYBM_DOP_TYPE_STANDALONE_TRANSPORT_MASK : HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK;
+    const auto network = options->bmDataOpType & networkMask;
+    if ((network & (network - 1U)) != 0U) {
+        BM_LOG_ERROR("network protocols conflict: rankId=" << options->rankId
+                                                           << " bmDataOpType=" << options->bmDataOpType);
         return BM_INVALID_PARAM;
     }
 
-    const bool hasHostShm = (options->bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0;
     if (hasHostShm) {
         if ((options->memType & HYBM_MEM_TYPE_DEVICE) != 0 || options->deviceVASpace != 0 ||
             options->maxHBMSize != 0U) {
@@ -1477,14 +1502,13 @@ int MemEntityDefault::CheckOptions(const hybm_options *options) noexcept
             return BM_INVALID_PARAM;
         }
         // 纯 HOST_SHM 模式要求非零本地地址空间，组合模式允许 proxy 不提供本地内存。
-        if (enabledDeviceNetworkProtocols == 0U && options->hostVASpace == 0U) {
+        if (network == 0U && options->hostVASpace == 0U) {
             BM_LOG_ERROR("HOST_SHM op type requires non-zero host VASpace");
             return BM_INVALID_PARAM;
         }
-        constexpr uint32_t forbidden =
-            HYBM_DOP_TYPE_SDMA | HYBM_DOP_TYPE_HOST_RDMA | HYBM_DOP_TYPE_HOST_URMA | HYBM_DOP_TYPE_HOST_TCP;
+        constexpr uint32_t forbidden = HYBM_DOP_TYPE_SDMA | HYBM_DOP_TYPE_HOST_URMA | HYBM_DOP_TYPE_HOST_TCP;
         if ((options->bmDataOpType & forbidden) != 0U) {
-            BM_LOG_ERROR("HOST_SHM cannot mix with SDMA or host RDMA/URMA/TCP, bmDataOpType=" << options->bmDataOpType);
+            BM_LOG_ERROR("HOST_SHM cannot mix with SDMA or host URMA/TCP, bmDataOpType=" << options->bmDataOpType);
             return BM_INVALID_PARAM;
         }
     }
@@ -1499,8 +1523,8 @@ int MemEntityDefault::CheckOptions(const hybm_options *options) noexcept
 
 int MemEntityDefault::LoadExtendLibrary() noexcept
 {
-    constexpr uint32_t deviceInterMask = HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK;
-    if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0 && (options_.bmDataOpType & deviceInterMask) == 0U) {
+    if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0 &&
+        (options_.bmDataOpType & HYBM_DOP_TYPE_STANDALONE_TRANSPORT_MASK) == 0U) {
         BM_LOG_DEBUG("HOST_SHM-only data operator selected, skip loading transport extend libraries.");
         return BM_OK;
     }
@@ -1582,6 +1606,12 @@ void MemEntityDefault::SetHybmDeviceInfo(HybmDeviceMeta &info)
     }
 }
 
+static bool HasImportedTransportKey(ImportEntryKind kind, uint32_t dataOpType)
+{
+    return kind == ImportEntryKind::PeerSlice ||
+           (kind == ImportEntryKind::ProviderPool && (dataOpType & HYBM_DOP_TYPE_HOST_RDMA) != 0U);
+}
+
 int32_t MemEntityDefault::ImportForTransportPrecheck(const ExchangeInfoReader desc[], uint32_t &count,
                                                      const std::vector<ImportEntryKind> &types, void *addresses[],
                                                      uint32_t overrideRank)
@@ -1589,7 +1619,7 @@ int32_t MemEntityDefault::ImportForTransportPrecheck(const ExchangeInfoReader de
     int ret = BM_OK;
     SliceExportTransportKey transportKey;
     for (auto i = 0U; i < count; i++) {
-        if (types[i] != ImportEntryKind::PeerSlice) {
+        if (!HasImportedTransportKey(types[i], options_.bmDataOpType)) {
             if (addresses != nullptr) {
                 addresses[i] = nullptr;
             }
@@ -1630,12 +1660,7 @@ int32_t MemEntityDefault::ImportForTransport() noexcept
     transport::HybmTransPrepareOptions transOptions;
     std::unique_lock<std::mutex> uniqueLock{importMutex_};
     for (auto &rank : importedRanks_) {
-        // Peers without a transport (e.g. a bare provider) export an empty nic and cannot be connected.
-        if (rank.second.nic[0] == '\0') {
-            continue;
-        }
-        // A proxy only connects (device RDMA) to peers on the same node-unique phyDevId.
-        if (options_.clusterRole == HYBM_CLUSTER_ROLE_PROXY && rank.second.phyDevId != LocalPhyDevId()) {
+        if (!CanPrepareTransportPeer(rank.second)) {
             continue;
         }
 
@@ -1796,46 +1821,55 @@ Result MemEntityDefault::InitDramSegment()
     return BM_OK;
 }
 
+Result MemEntityDefault::InitProviderService(const transport::TransportOptions &transportOptions)
+{
+    std::vector<uint32_t> providerDevices;
+    if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_RDMA) != 0U) {
+        providerServer_ = std::make_shared<transport::host::HostRdmaProviderService>();
+    } else {
+        if ((options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_URMA) != 0U) {
+            providerServer_ = std::make_shared<transport::device::UrmaProviderControlServer>();
+        } else {
+            providerServer_ = std::make_shared<transport::device::RdmaProviderControlServer>();
+        }
+        providerDevices = ProviderDeviceIds();
+        if (providerDevices.empty()) {
+            BM_LOG_ERROR("provider has no device to bind, check ASCEND_RT_VISIBLE_DEVICES and the visible NPUs.");
+            return BM_ERROR;
+        }
+    }
+    if (!providerServer_->Init({providerDevices, transportOptions})) {
+        BM_LOG_ERROR("provider control server init failed.");
+        return BM_ERROR;
+    }
+    return BM_OK;
+}
+
 Result MemEntityDefault::InitTransManager()
 {
-    constexpr uint32_t hostComboDeviceMask = HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK;
     if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0) {
-        if ((options_.bmDataOpType & hostComboDeviceMask) == 0U) {
+        if ((options_.bmDataOpType & HYBM_DOP_TYPE_STANDALONE_TRANSPORT_MASK) == 0U) {
             BM_LOG_DEBUG("HOST_SHM-only data operator selected, skip transport manager initialization.");
             return BM_OK;
         }
-        transport::TransportOptions proxyOptions{};
-        proxyOptions.rankId = options_.rankId;
-        proxyOptions.rankCount = options_.rankCount;
-        proxyOptions.deviceId = options_.devId;
-        proxyOptions.protocol = options_.bmDataOpType;
-        proxyOptions.scene = options_.scene;
-        proxyOptions.initialType = options_.bmType;
-        proxyOptions.nic = options_.transUrl;
-        proxyOptions.tlsOption = options_.tlsOption;
+        transport::TransportOptions transportOptions{};
+        transportOptions.rankId = options_.rankId;
+        transportOptions.rankCount = options_.rankCount;
+        transportOptions.deviceId = options_.devId;
+        transportOptions.protocol = options_.bmDataOpType;
+        transportOptions.scene = options_.scene;
+        transportOptions.initialType = options_.bmType;
+        transportOptions.nic = options_.transUrl;
+        transportOptions.tlsOption = options_.tlsOption;
 
         if (ResolveHostComboRole(options_.clusterRole, options_.hostVASpace) == HYBM_CLUSTER_ROLE_PROVIDER) {
-            if ((options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_URMA) != 0U) {
-                providerServer_ = std::make_shared<transport::device::UrmaProviderControlServer>();
-            } else {
-                providerServer_ = std::make_shared<transport::device::RdmaProviderControlServer>();
-            }
-            const auto providerDevices = ProviderDeviceIds();
-            if (providerDevices.empty()) {
-                BM_LOG_ERROR("provider has no device to bind, check ASCEND_RT_VISIBLE_DEVICES and the visible NPUs.");
-                return BM_ERROR;
-            }
-            if (!providerServer_->Init({providerDevices, proxyOptions})) {
-                BM_LOG_ERROR("provider control server init failed.");
-                return BM_ERROR;
-            }
-            return BM_OK;
+            return InitProviderService(transportOptions);
         }
 
         transportManager_ = transport::TransportManager::Create(transport::TT_COMPOSE, tagManager_);
         BM_ASSERT_LOG_AND_RETURN(transportManager_ != nullptr, "Failed to create compose transport manager.", BM_ERROR);
-        proxyOptions.isProxy = true;
-        auto ret = transportManager_->OpenDevice(proxyOptions);
+        transportOptions.isProxy = true;
+        auto ret = transportManager_->OpenDevice(transportOptions);
         if (ret != BM_OK) {
             BM_LOG_ERROR("proxy transport open device failed: " << ret);
             return ret;
@@ -1889,9 +1923,7 @@ Result MemEntityDefault::InitDataOperator()
         return BM_OK;
     }
 
-    constexpr uint32_t deviceInterMask = HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK;
-    if ((options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0 && (options_.bmDataOpType & deviceInterMask) != 0U &&
-        options_.hostVASpace > 0U) {
+    if (providerServer_ != nullptr) {
         BM_LOG_INFO("provider does not create a data operator.");
         return BM_OK;
     }
@@ -1997,31 +2029,21 @@ hybm_data_op_type MemEntityDefault::CanReachDataOperators(uint32_t remoteRank) c
         for (const auto protocol : protocols) {
             reachable |= protocol;
         }
+        reachable &= options_.bmDataOpType;
+        if ((reachable & HYBM_DOP_TYPE_HOST_RDMA) != 0U) {
+            auto compose = std::dynamic_pointer_cast<transport::ComposeTransportManager>(transportManager_);
+            auto host = compose != nullptr ? compose->GetTransport(HYBM_DOP_TYPE_HOST_RDMA) : transportManager_;
+            if (host == nullptr || host->GetConnectedProtocols(remoteRank).empty()) {
+                return static_cast<hybm_data_op_type>(0U);
+            }
+        }
         return static_cast<hybm_data_op_type>(reachable);
     }
-    uint32_t supportDataOp = 0U;
+    constexpr uint32_t transportTypes = HYBM_DOP_TYPE_DEVICE_RDMA | HYBM_DOP_TYPE_DEVICE_URMA |
+                                        HYBM_DOP_TYPE_HOST_RDMA | HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_HOST_URMA;
+    uint32_t supportDataOp = options_.bmDataOpType & transportTypes;
     if ((options_.bmDataOpType & HYBM_DOP_TYPE_SDMA) && SdmaReaches(remoteRank)) {
         supportDataOp |= (HYBM_DOP_TYPE_MTE | HYBM_DOP_TYPE_SDMA);
-    }
-
-    if (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_RDMA) {
-        supportDataOp |= HYBM_DOP_TYPE_DEVICE_RDMA;
-    }
-
-    if (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_URMA) {
-        supportDataOp |= HYBM_DOP_TYPE_DEVICE_URMA;
-    }
-
-    if (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_RDMA) {
-        supportDataOp |= HYBM_DOP_TYPE_HOST_RDMA;
-    }
-
-    if (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) {
-        supportDataOp |= HYBM_DOP_TYPE_HOST_SHM;
-    }
-
-    if (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_URMA) {
-        supportDataOp |= HYBM_DOP_TYPE_HOST_URMA;
     }
     return static_cast<hybm_data_op_type>(supportDataOp);
 }
@@ -2057,9 +2079,10 @@ int32_t MemEntityDefault::SetThreadAclDevice()
 
 void MemEntityDefault::ReleaseResources()
 {
-    const bool standaloneUrma = (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U &&
-                                (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_URMA) != 0U;
-    if (!initialized_ && !standaloneUrma) {
+    const bool standaloneTransport =
+        (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U &&
+        (options_.bmDataOpType & (HYBM_DOP_TYPE_DEVICE_URMA | HYBM_DOP_TYPE_HOST_RDMA)) != 0U;
+    if (!initialized_ && !standaloneTransport) {
         return;
     }
     const bool proxyMode = (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U && transportManager_ != nullptr;
@@ -2100,9 +2123,7 @@ void MemEntityDefault::ReleaseResources()
     dramGva_ = nullptr;
     hbmSegment_.reset();
     dramSegment_.reset();
-    if (transportManager_ != nullptr) {
-        transportManager_.reset();
-    }
+    transportManager_.reset();
     tagManager_.reset();
     transportPrepared_ = false;
     initialized_ = false;

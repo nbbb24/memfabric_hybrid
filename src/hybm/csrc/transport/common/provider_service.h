@@ -23,6 +23,10 @@ public:
     virtual bool Init(const ProviderServiceOptions &options) = 0;
     virtual bool RegisterMemory(void *hostAddr, uint64_t size, uint64_t gvaBase, uint32_t providerRank) = 0;
     virtual bool Start() = 0;
+    virtual Result ExportMemoryKey(TransportMemoryKey &) const
+    {
+        return BM_OK;
+    }
     virtual void Stop() = 0;
     virtual bool CleanupComplete() = 0;
     virtual const std::string &GetControlUrl() const = 0;

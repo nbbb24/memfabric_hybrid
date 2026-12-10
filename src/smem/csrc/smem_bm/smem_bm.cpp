@@ -359,30 +359,29 @@ static int32_t smem_bm_create2_inner(uint32_t id, const smem_bm_create_option_t 
         SM_LOG_AND_SET_LAST_ERROR_CODE(SM_INVALID_PARAM, "invalid data op type: " << option->dataOpType);
         return SM_INVALID_PARAM;
     }
-    constexpr uint32_t deviceInterMask = SMEMB_DATA_OP_DEVICE_RDMA | SMEMB_DATA_OP_DEVICE_URMA;
+    constexpr uint32_t standaloneTransportMask =
+        SMEMB_DATA_OP_DEVICE_RDMA | SMEMB_DATA_OP_DEVICE_URMA | SMEMB_DATA_OP_HOST_RDMA;
     const bool isHostShm = (option->dataOpType & SMEMB_DATA_OP_HOST_SHM) != 0;
-    const uint32_t deviceInter = option->dataOpType & deviceInterMask;
-    const bool isHostCombo = isHostShm && deviceInter != 0U;
+    const uint32_t standaloneTransport = option->dataOpType & standaloneTransportMask;
+    const bool isHostCombo = isHostShm && standaloneTransport != 0U;
     if (isHostShm) {
-        // HOST_SHM 最多搭配一种跨节点 device 协议。
-        if ((deviceInter & (deviceInter - 1U)) != 0U) {
+        // HOST_SHM 最多搭配一种跨节点传输协议。
+        if ((standaloneTransport & (standaloneTransport - 1U)) != 0U) {
             SM_LOG_AND_SET_LAST_ERROR_CODE(
                 SM_INVALID_PARAM,
-                "HOST_SHM can only pair with one device transport, dataOpType=" << option->dataOpType);
+                "HOST_SHM can only pair with one network transport, dataOpType=" << option->dataOpType);
             return SM_INVALID_PARAM;
         }
-        // HOST_SHM 不允许本地贡献 HBM；与 device 协议组合时，maxHbmSize 也必须为零。
+        // HOST_SHM 不允许本地贡献 HBM；与跨节点协议组合时，maxHbmSize 也必须为零。
         if (option->localHBMSize != 0U || (isHostCombo && option->maxHbmSize != 0U)) {
             SM_LOG_AND_SET_LAST_ERROR_CODE(SM_INVALID_PARAM,
                                            "HOST_SHM op type only supports DRAM shared memory without HBM");
             return SM_INVALID_PARAM;
         }
-        constexpr uint32_t forbidden =
-            SMEMB_DATA_OP_SDMA | SMEMB_DATA_OP_HOST_RDMA | SMEMB_DATA_OP_HOST_URMA | SMEMB_DATA_OP_HOST_TCP;
+        constexpr uint32_t forbidden = SMEMB_DATA_OP_SDMA | SMEMB_DATA_OP_HOST_URMA | SMEMB_DATA_OP_HOST_TCP;
         if ((option->dataOpType & forbidden) != 0U) {
             SM_LOG_AND_SET_LAST_ERROR_CODE(
-                SM_INVALID_PARAM,
-                "HOST_SHM cannot mix with SDMA or host RDMA/URMA/TCP, dataOpType=" << option->dataOpType);
+                SM_INVALID_PARAM, "HOST_SHM cannot mix with SDMA or host URMA/TCP, dataOpType=" << option->dataOpType);
             return SM_INVALID_PARAM;
         }
     }

@@ -111,6 +111,11 @@ private:
     int32_t LoadExtendLibrary() noexcept;
     int32_t UpdateHybmDeviceInfo(uint32_t extCtxSize) noexcept;
     void SetHybmDeviceInfo(HybmDeviceMeta &info);
+    int32_t ResolveSliceTransportKey(const MemSlicePtr &realSlice, bool hasSliceTransport,
+                                     SliceExportTransportKey &transportKey) const noexcept;
+    int32_t PrepareDeviceProviderLinks(const HybmConnBasedSegment &connSegment);
+    bool CanPrepareTransportPeer(const EntityExportInfo &peer) const noexcept;
+    Result InitProviderService(const transport::TransportOptions &transportOptions);
     int32_t ImportForTransport() noexcept;
     uint16_t LocalPhyDevId() const noexcept;
     int32_t ImportForSegment(const ExchangeInfoReader desc[], uint32_t count, void *addresses[], uint32_t overrideRank,

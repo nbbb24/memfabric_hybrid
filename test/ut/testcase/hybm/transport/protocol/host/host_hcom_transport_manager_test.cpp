@@ -21,9 +21,11 @@
 #define private   public
 #define protected public
 #include "host_hcom_transport_manager.h"
+#include "standalone_host_rdma_transport_manager.h"
 #include "host_hcom_common.h"
 #include "host_hcom_helper.h"
 #include "dl_hcom_api.h"
+#include "host_rdma_provider_service.h"
 #undef private
 #undef protected
 
@@ -1720,4 +1722,234 @@ TEST(HcomTransportManagerTest, HcomChannelDisconnectedNoMatchChannel)
 
     // 不存在 0x9UL 这个 channel，只验证不会崩溃。
     mgr->HcomChannelDisconnected(0, static_cast<Hcom_Channel>(0x9UL));
+}
+
+TEST(StandaloneHostRdmaTransportManagerTest, LowerRankProxyUsesNativeHcomConnectWithPoolMr)
+{
+    DlHcomApiFnGuard guard;
+    DlHcomApi::gServiceConnect = [](Hcom_Service, const char *url, Hcom_Channel *channel,
+                                    Service_ConnectOptions options) {
+        EXPECT_STREQ(url, "tcp://192.0.2.1:2000");
+        HcomPayload payload{};
+        payload.client = 0;
+        payload.server = 1;
+        EXPECT_STREQ(options.payLoad, std::to_string(payload.payload).c_str());
+        EXPECT_EQ(options.linkCount, 1);
+        *channel = 0x99UL;
+        return 0;
+    };
+    auto mgr = std::make_shared<StandaloneHostRdmaTransportManager>();
+    SetupManager(mgr, 2, 0);
+    mgr->isProxy_ = true;
+    mgr->brokenChannels_.assign(2, 0);
+    HybmTransPrepareOptions options;
+    options.options[1].nic = "tcp://192.0.2.1:2000";
+    ASSERT_EQ(mgr->Prepare(options), BM_OK);
+    EXPECT_EQ(mgr->ConnectRank(1), BM_NOT_INITIALIZED);
+    EXPECT_EQ(mgr->channels_[1], 0);
+
+    RegMemoryKey region{};
+    region.type = TT_HCOM;
+    region.gva = 0x8000;
+    region.hcomInfo.lAddress = 0x1000;
+    region.hcomInfo.size = 0x1000;
+    TransportMemoryKey key;
+    WriteStructToKey(region, key);
+    options.options[1].memKeys.push_back(key);
+    ASSERT_EQ(mgr->UpdateRankOptions(options), BM_OK);
+    ASSERT_EQ(mgr->ConnectRank(1), BM_OK);
+    EXPECT_EQ(mgr->GetConnectedProtocols(1), std::vector<uint32_t>{HYBM_DOP_TYPE_HOST_RDMA});
+
+    static unsigned released;
+    released = 0;
+    DlHcomApi::gServiceDisConnectFunc = [](Hcom_Service, Hcom_Channel ch) {
+        EXPECT_EQ(ch, 0x99UL);
+        ++released;
+        return 0;
+    };
+    mgr->HcomChannelDisconnected(1, 0x99UL);
+    EXPECT_TRUE(mgr->GetConnectedProtocols(1).empty());
+    EXPECT_EQ(released, 0U);
+    ASSERT_EQ(mgr->ConnectRank(1), BM_OK);
+    EXPECT_EQ(released, 1U);
+    ASSERT_EQ(mgr->RemoveRanks({1}), BM_OK);
+    EXPECT_EQ(released, 2U);
+    EXPECT_TRUE(mgr->GetConnectedProtocols(1).empty());
+    EXPECT_TRUE(mgr->mrs_[1].empty());
+    EXPECT_EQ(mgr->ConnectRank(1), BM_NOT_INITIALIZED);
+
+    region.hcomInfo.lAddress = 0x2000;
+    WriteStructToKey(region, options.options[1].memKeys.front());
+    ASSERT_EQ(mgr->UpdateRankOptions(options), BM_OK);
+    EXPECT_EQ(mgr->mrs_[1].begin()->lva, 0x2000);
+    EXPECT_EQ(mgr->ConnectRank(1), BM_OK);
+}
+
+TEST(StandaloneHostRdmaTransportManagerTest, ProviderReportsNativeHcomChannelAndDoesNotDial)
+{
+    DlHcomApiFnGuard guard;
+    static unsigned released;
+    released = 0;
+    DlHcomApi::gServiceDisConnectFunc = [](Hcom_Service, Hcom_Channel ch) {
+        EXPECT_EQ(ch, released == 0 ? 11 : 22);
+        ++released;
+        return 0;
+    };
+    auto mgr = std::make_shared<StandaloneHostRdmaTransportManager>();
+    SetupManager(mgr, 2, 1);
+    mgr->brokenChannels_.assign(2, 0);
+    HcomPayload payload{};
+    payload.client = 0;
+    payload.server = 1;
+    auto text = std::to_string(payload.payload);
+    EXPECT_EQ(mgr->ConnectRank(0), BM_OK);
+    EXPECT_TRUE(mgr->GetPeerRanks().empty());
+    ASSERT_EQ(mgr->OnNewEndPoint(11, text.c_str()), BM_OK);
+    ASSERT_EQ(mgr->OnNewEndPoint(22, text.c_str()), BM_OK);
+    EXPECT_EQ(released, 1U);
+    EXPECT_EQ(mgr->GetPeerRanks(), std::vector<uint32_t>{0});
+    EXPECT_EQ(mgr->GetConnectedProtocols(0), std::vector<uint32_t>{HYBM_DOP_TYPE_HOST_RDMA});
+    ASSERT_EQ(mgr->OnEndPointBroken(11, text.c_str()), BM_OK);
+    EXPECT_FALSE(mgr->GetConnectedProtocols(0).empty());
+    ASSERT_EQ(mgr->OnEndPointBroken(22, text.c_str()), BM_OK);
+    EXPECT_EQ(released, 2U);
+    EXPECT_TRUE(mgr->GetConnectedProtocols(0).empty());
+    EXPECT_EQ(mgr->GetPeerRanks(), std::vector<uint32_t>{0});
+}
+
+TEST(StandaloneHostRdmaTransportManagerTest, ProviderRemovalKeepsLocalPoolRegistration)
+{
+    DlHcomApiFnGuard guard;
+    DlHcomApi::gServiceDisConnectFunc = nullptr;
+    auto mgr = std::make_shared<StandaloneHostRdmaTransportManager>();
+    SetupManager(mgr, 2);
+    HcomMemoryRegion mr{};
+    mr.addr = 0x1000;
+    mr.size = 0x1000;
+    mgr->mrs_[0].insert(mr);
+    mgr->mrs_[1].insert(mr);
+    mgr->brokenChannels_.assign(2, 0);
+    EXPECT_EQ(mgr->RemoveRanks({0, 1}), BM_OK);
+    EXPECT_EQ(mgr->mrs_[0].size(), 1);
+    EXPECT_TRUE(mgr->mrs_[1].empty());
+}
+
+TEST(StandaloneHostRdmaTransportManagerTest, ProviderExportsOnePoolKeyUntilTeardown)
+{
+    DlHcomApiFnGuard guard;
+    DlHcomApi::gServiceCreate = FakeServiceCreate;
+    DlHcomApi::gServiceBind = FakeServiceBind;
+    DlHcomApi::gServiceStart = FakeServiceStart;
+    DlHcomApi::gServiceDestroy = FakeServiceDestroy;
+    DlHcomApi::gServiceSetTlsOptions = FakeSetTlsOptions;
+    DlHcomApi::gServiceRegisterChannelBrokerHandler = FakeRegisterChannelBrokerHandler;
+    DlHcomApi::gServiceRegisterHandler = FakeRegisterHandler;
+    DlHcomApi::gServiceSetDeviceIpMask = FakeSetDeviceIpMask;
+    DlHcomApi::gSetExternalLogger = FakeSetExternalLogger;
+    DlHcomApi::gServiceRegisterAssignMemoryRegion = FakeRegisterAssignMr;
+    DlHcomApi::gServiceGetMemoryRegionInfo = FakeGetMrInfo;
+    static unsigned deregistrations;
+    deregistrations = 0;
+    DlHcomApi::gServiceDestroyMemoryRegion = [](Hcom_Service, Service_MemoryRegion mr) {
+        EXPECT_EQ(mr, 0x1234UL);
+        ++deregistrations;
+        return static_cast<int>(BM_OK);
+    };
+
+    device::ProviderServiceOptions options{};
+    options.transport.rankCount = 2;
+    options.transport.protocol = HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_HOST_RDMA;
+    options.transport.nic = "tcp://127.0.0.1:2048";
+    HostRdmaProviderService provider;
+    ASSERT_TRUE(provider.Init(options));
+    EXPECT_FALSE(provider.transportManager_.reconnect_.started_.load());
+    ASSERT_TRUE(provider.RegisterMemory(reinterpret_cast<void *>(0x1000), 0x2000, 0x8000, 0));
+    ASSERT_TRUE(provider.Start());
+    TransportMemoryKey key, replayed, hostKey;
+    ASSERT_EQ(provider.ExportMemoryKey(key), BM_OK);
+    ASSERT_EQ(provider.ExportMemoryKey(replayed), BM_OK);
+    EXPECT_EQ(key, replayed);
+    ReadHostMemoryKey(key, hostKey);
+    RegMemoryKey mr{};
+    ASSERT_TRUE(ReadStructFromKey(hostKey, mr));
+    EXPECT_EQ(mr.type, TT_HCOM);
+    EXPECT_EQ(mr.gva, 0x8000UL);
+    EXPECT_EQ(mr.hcomInfo.lAddress, 0x1000UL);
+    EXPECT_EQ(mr.hcomInfo.size, 0x2000UL);
+    EXPECT_EQ(mr.hcomInfo.lKey.keys[0], 0x1111111100000000ULL);
+
+    provider.Stop();
+    EXPECT_TRUE(provider.CleanupComplete());
+    EXPECT_EQ(provider.ExportMemoryKey(replayed), BM_NOT_INITIALIZED);
+
+    provider.Stop();
+    EXPECT_EQ(deregistrations, 1U);
+}
+
+TEST(StandaloneHostRdmaTransportManagerTest, BrokenCallbackBeforeConnectReturnsCannotPublishChannel)
+{
+    DlHcomApiFnGuard guard;
+    auto mgr = std::make_shared<StandaloneHostRdmaTransportManager>();
+    SetupManager(mgr, 2);
+    mgr->isProxy_ = true;
+    mgr->brokenChannels_.assign(2, 0);
+    mgr->nics_[1] = "tcp://192.0.2.1:2000";
+    mgr->mrs_[1].insert(HcomMemoryRegion{});
+    static StandaloneHostRdmaTransportManager *connecting;
+    connecting = mgr.get();
+    DlHcomApi::gServiceConnect = [](Hcom_Service, const char *, Hcom_Channel *channel, Service_ConnectOptions options) {
+        EXPECT_EQ(connecting->OnEndPointBroken(22, options.payLoad), BM_OK);
+        *channel = 22;
+        return 0;
+    };
+    static unsigned released;
+    released = 0;
+    DlHcomApi::gServiceDisConnectFunc = [](Hcom_Service, Hcom_Channel ch) {
+        EXPECT_EQ(ch, 22);
+        ++released;
+        return 0;
+    };
+    EXPECT_EQ(mgr->ConnectRank(1), BM_NOT_CONNECTED);
+    EXPECT_TRUE(mgr->GetConnectedProtocols(1).empty());
+    EXPECT_EQ(released, 1U);
+    connecting = nullptr;
+
+    DlHcomApi::gServiceConnect = [](Hcom_Service, const char *, Hcom_Channel *channel, Service_ConnectOptions) {
+        *channel = 22;
+        return 0;
+    };
+    EXPECT_EQ(mgr->ConnectRank(1), BM_OK);
+    EXPECT_EQ(mgr->GetConnectedProtocols(1), std::vector<uint32_t>{HYBM_DOP_TYPE_HOST_RDMA});
+}
+
+TEST(StandaloneHostRdmaTransportManagerTest, ScalarTransfersSliceBuffersLargerThanFourGiB)
+{
+    DlHcomApiFnGuard guard;
+    static std::vector<uint32_t> sizes;
+    const uint32_t slice = 1U << 30;
+    const uint64_t bytes = 4UL * slice + 1;
+    auto mgr = std::make_shared<StandaloneHostRdmaTransportManager>();
+    SetupManager(mgr, 2);
+    mgr->channels_[1] = 22;
+    mgr->runtimeConfig_.maxSliceSize = slice;
+    HcomMemoryRegion mr{};
+    mr.addr = 0x1000UL;
+    mr.lva = mr.addr;
+    mr.size = bytes;
+    mgr->mrs_[0].insert(mr);
+    mgr->mrs_[1].insert(mr);
+    DlHcomApi::gContextGetResult = FakeContextGetResultOk;
+    DlHcomApi::gChannelGet = [](Hcom_Channel, Channel_OneSideRequest req, Channel_Callback *callback) {
+        sizes.push_back(req.size);
+        callback->cb(callback->arg, 0);
+        return 0;
+    };
+    DlHcomApi::gChannelPut = DlHcomApi::gChannelGet;
+    const std::vector<uint32_t> expected{slice, slice, slice, slice, 1};
+    sizes.clear();
+    EXPECT_EQ(mgr->ReadRemote(1, mr.addr, mr.addr, bytes), BM_OK);
+    EXPECT_EQ(sizes, expected);
+    sizes.clear();
+    EXPECT_EQ(mgr->WriteRemote(1, mr.addr, mr.addr, bytes), BM_OK);
+    EXPECT_EQ(sizes, expected);
 }

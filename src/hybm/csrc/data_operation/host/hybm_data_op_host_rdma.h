@@ -21,10 +21,13 @@
 namespace ock {
 namespace mf {
 
+namespace transport::host {
+class StandaloneHostRdmaTransportManager;
+}
+
 class HostDataOpRDMA : public DataOperator {
 public:
-    HostDataOpRDMA(uint32_t rankId, transport::TransManagerPtr transportManager) noexcept
-        : rankId_(rankId), transportManager_{std::move(transportManager)} {};
+    HostDataOpRDMA(uint32_t rankId, transport::TransManagerPtr transportManager) noexcept;
 
     ~HostDataOpRDMA() override;
 
@@ -41,6 +44,8 @@ public:
     Result Wait(int32_t waitId) noexcept override;
 
 private:
+    Result CopyTransformedBatch(const hybm_batch_copy_params &params, hybm_data_copy_direction direction,
+                                const ExtOptions &options) noexcept;
     Result CopyHost2Gva(const void *srcVA, void *destVA, uint64_t length, const ExtOptions &options);
     Result CopyGva2Host(const void *srcVA, void *destVA, uint64_t length, const ExtOptions &options);
     Result CopyDevice2Gva(const void *srcVA, void *destVA, uint64_t length, const ExtOptions &options);
@@ -76,6 +81,8 @@ private:
                           std::unordered_map<uint32_t, CopyDescriptor> &notRegistered, const uint32_t rankId) noexcept;
     Result BatchWriteLD2RH(uint32_t rmtRankId, CopyDescriptor &rmtCopyDescriptor, const ExtOptions &options) noexcept;
     Result BatchReadRH2LD(uint32_t rmtRankId, CopyDescriptor &rmtCopyDescriptor, const ExtOptions &options) noexcept;
+    Result BatchReadRH2LDWithoutSwap(CopyDescriptor &descriptor, size_t offset, const ExtOptions &options,
+                                     Result swapRet) noexcept;
     // 直发单边 RDMA：调用前已确认本地内存注册为 MR；远端是 host 还是 device 由远端 MR 决定，语义相同
     Result BatchWriteRemote(uint32_t rmtRankId, CopyDescriptor &rmtCopyDescriptor, const ExtOptions &options) noexcept;
     Result BatchReadRemote(uint32_t rmtRankId, CopyDescriptor &rmtCopyDescriptor, const ExtOptions &options) noexcept;
@@ -95,6 +102,7 @@ private:
     void *rdmaSwapBaseAddr_{nullptr};
     uint64_t rdmaSwapSpaceSize_{0};
     transport::TransManagerPtr transportManager_;
+    transport::host::StandaloneHostRdmaTransportManager *standaloneTransport_;
     std::shared_ptr<RbtreeRangePool> rdmaSwapMemoryAllocator_;
 };
 } // namespace mf

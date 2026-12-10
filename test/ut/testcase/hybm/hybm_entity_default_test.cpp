@@ -17,6 +17,8 @@
 #define private   public
 #define protected public
 #include "hybm_entity_default.h"
+#include "compose_transport_manager.h"
+#include "standalone_host_rdma_transport_manager.h"
 #include "hybm_conn_based_segment.h"
 #include "hybm_mem_segment.h"
 #include "hybm_data_operator.h"
@@ -1753,6 +1755,10 @@ TEST_F(HybmEntityDefaultTest, InitHbmSegment_SharedForMixedSdmaAndDeviceRdma)
     entity.options_.bmDataOpType = HYBM_DOP_TYPE_DEVICE_RDMA;
     EXPECT_EQ(entity.InitHbmSegment(), BM_OK);
     EXPECT_FALSE(g_createdSegmentOptions.shared);
+
+    entity.options_.bmDataOpType = HYBM_DOP_TYPE_HOST_RDMA;
+    EXPECT_EQ(entity.InitHbmSegment(), BM_OK);
+    EXPECT_FALSE(g_createdSegmentOptions.shared);
 }
 
 TEST_F(HybmEntityDefaultTest, InitDramSegment_SharedForMixedSdmaAndDeviceRdma)
@@ -1904,6 +1910,40 @@ TEST_F(HybmEntityDefaultTest, CanReachDataOperators_WithDeviceRdma)
     entity.options_.bmDataOpType = HYBM_DOP_TYPE_DEVICE_RDMA;
     auto opType = entity.CanReachDataOperators(TEST_RANK_1);
     EXPECT_NE(static_cast<uint32_t>(opType) & HYBM_DOP_TYPE_DEVICE_RDMA, 0U);
+}
+
+TEST_F(HybmEntityDefaultTest, HostProxyReportsOnlyConfiguredProtocolFromHostTransport)
+{
+    ock::mf::MemEntityDefault entity(TEST_DEVICE_ID_CAN_REACH_MULTI);
+    entity.options_.bmDataOpType = static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_HOST_RDMA);
+    auto segment = std::make_shared<ock::mf::HybmConnBasedSegment>(ock::mf::MemSegmentOptions{}, 0);
+    segment->clusterRole_ = HYBM_CLUSTER_ROLE_PROXY;
+    segment->importedProviders_.try_emplace(TEST_RANK_1);
+    entity.dramSegment_ = segment;
+    auto compose = std::make_shared<ock::mf::transport::ComposeTransportManager>(nullptr);
+    const uint32_t hostProtocols = HYBM_DOP_TYPE_HOST_RDMA | HYBM_DOP_TYPE_HOST_TCP | HYBM_DOP_TYPE_HOST_URMA;
+    auto host = std::make_shared<ock::mf::transport::host::StandaloneHostRdmaTransportManager>();
+    host->rankCount_ = 2;
+    host->isProxy_ = true;
+    host->channelMutex_ = std::vector<std::mutex>(2);
+    host->mrMutex_ = std::vector<std::mutex>(2);
+    host->mrs_.resize(2);
+    host->mrs_[TEST_RANK_1].emplace();
+    host->channels_ = {0, 22};
+    host->brokenChannels_ = {0, 0};
+    compose->transports_[hostProtocols] = host;
+    compose->connectedProtocols_[TEST_RANK_1] = {hostProtocols};
+    entity.transportManager_ = compose;
+
+    EXPECT_EQ(entity.CanReachDataOperators(TEST_RANK_1), HYBM_DOP_TYPE_HOST_RDMA);
+    std::vector<std::pair<uint32_t, bool>> states;
+    ASSERT_TRUE(entity.QueryDataLinkStates(states));
+    EXPECT_EQ(states, (decltype(states){{TEST_RANK_1, true}}));
+    host->HcomChannelDisconnected(TEST_RANK_1, 22);
+    EXPECT_EQ(entity.CanReachDataOperators(TEST_RANK_1), 0U);
+    states.clear();
+    ASSERT_TRUE(entity.QueryDataLinkStates(states));
+    EXPECT_EQ(states, (decltype(states){{TEST_RANK_1, false}}));
 }
 
 TEST_F(HybmEntityDefaultTest, CanReachDataOperators_MultipleFlags)
