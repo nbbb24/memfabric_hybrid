@@ -35,6 +35,7 @@
 #include "rdma_provider_control_server.h"
 #include "rdma_provider_device.h"
 #include "rdma_provider_link.h"
+#include "vendor/ascend/dl_hccp_api.h"
 #include "vendor/vendor_api.h"
 
 namespace ock {
@@ -289,14 +290,72 @@ void RdmaProviderControlServer::AcceptLoop()
 
 RdmaProviderDevice *RdmaProviderControlServer::SelectDevice(uint32_t proxyPhyId, uint32_t proxyRank)
 {
-    auto it = phyToDevice_.find(proxyPhyId);
-    if (it != phyToDevice_.end()) {
-        return it->second;
-    }
-    if (devices_.empty()) {
+    if (!DlHccpApi::HasRdevGetPortStatus()) {
+        BM_LOG_ERROR("RDMA provider cannot query port state: RaRdevGetPortStatus is unavailable, proxyRank="
+                     << proxyRank << " remotePhy=" << proxyPhyId);
         return nullptr;
     }
-    return devices_[proxyRank % devices_.size()].get();
+    bool queryFailed = false;
+    auto portActive = [&queryFailed](const RdmaProviderDevice &dev) {
+        HccpPortStatus status = HccpPortStatus::DOWN;
+        auto ret = DlHccpApi::RaRdevGetPortStatus(dev.rdmaHandle, status);
+        if (ret != BM_OK) {
+            queryFailed = true;
+            BM_LOG_WARN("RaRdevGetPortStatus failed, phyId=" << dev.phyId << " ret=" << ret);
+            return false;
+        }
+        if (status == HccpPortStatus::ACTIVE) {
+            return true;
+        }
+        BM_LOG_WARN("RDMA provider port is inactive, phyId=" << dev.phyId << " status=" << static_cast<int>(status));
+        return false;
+    };
+    auto it = phyToDevice_.find(proxyPhyId);
+    if (it != phyToDevice_.end() && portActive(*it->second)) {
+        return it->second;
+    }
+    for (size_t offset = 0; offset < devices_.size(); ++offset) {
+        auto &dev = devices_[(proxyRank + offset) % devices_.size()];
+        if (dev->phyId != proxyPhyId && portActive(*dev)) {
+            return dev.get();
+        }
+    }
+    BM_LOG_ERROR((queryFailed ? "RDMA provider could not confirm an active port due to a port query failure"
+                              : "All RDMA provider ports are down")
+                 << ", proxyRank=" << proxyRank << " remotePhy=" << proxyPhyId);
+    return nullptr;
+}
+
+bool RdmaProviderControlServer::PrepareHelloAck(uint32_t proxyRank, uint64_t removalGeneration,
+                                                RdmaProviderLinkHelloAck &ack)
+{
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (handshakeCancelled_) {
+        return false;
+    }
+    // 成员准入：只拒绝被移除过的 rank 是不够的，越界/自身 rank 必须在交换 QP/MR 之前挡掉。
+    if (rankCount_ == 0 || proxyRank >= rankCount_ || proxyRank == providerRank_) {
+        BM_LOG_ERROR("RDMA provider invalid HELLO, providerRank=" << providerRank_ << " proxyRank=" << proxyRank
+                                                                  << " rankCount=" << rankCount_);
+        return false;
+    }
+    auto removed = rankRemovalGenerations_.find(proxyRank);
+    if (removed != rankRemovalGenerations_.end() && removalGeneration < removed->second) {
+        BM_LOG_ERROR("RDMA provider stale handshake, proxyRank=" << proxyRank
+                                                                 << " handshakeGeneration=" << removalGeneration
+                                                                 << " removedGeneration=" << removed->second);
+        return false;
+    }
+    handshakeRank_ = proxyRank;
+    peerRanks_.insert(proxyRank);
+    ack = {RDMA_PROVIDER_LINK_MAGIC,
+           RDMA_PROVIDER_LINK_VERSION,
+           memoryReady_.load(std::memory_order_acquire) ? 0 : -1,
+           0,
+           providerRank_,
+           gvaBase_,
+           size_};
+    return true;
 }
 
 void RdmaProviderControlServer::HandleClient(int fd, uint64_t removalGeneration)
@@ -325,35 +384,14 @@ void RdmaProviderControlServer::HandleClient(int fd, uint64_t removalGeneration)
         return;
     }
     RdmaProviderLinkHelloAck ack{};
-    RdmaProviderDevice *dev;
-    {
-        std::lock_guard<std::mutex> lock(mutex_);
-        if (handshakeCancelled_) {
-            return;
-        }
-        // 成员准入：只拒绝被移除过的 rank 是不够的，越界/自身 rank 必须在交换 QP/MR 之前挡掉。
-        if (rankCount_ == 0 || hello.proxyRank >= rankCount_ || hello.proxyRank == providerRank_) {
-            BM_LOG_ERROR("RDMA provider invalid HELLO, providerRank="
-                         << providerRank_ << " proxyRank=" << hello.proxyRank << " rankCount=" << rankCount_);
-            return;
-        }
-        auto removed = rankRemovalGenerations_.find(hello.proxyRank);
-        if (removed != rankRemovalGenerations_.end() && removalGeneration < removed->second) {
-            BM_LOG_ERROR("RDMA provider stale handshake, proxyRank=" << hello.proxyRank
-                                                                     << " handshakeGeneration=" << removalGeneration
-                                                                     << " removedGeneration=" << removed->second);
-            return;
-        }
-        handshakeRank_ = hello.proxyRank;
-        peerRanks_.insert(hello.proxyRank);
-        dev = SelectDevice(hello.proxyPhyId, hello.proxyRank);
-        ack = {RDMA_PROVIDER_LINK_MAGIC,
-               RDMA_PROVIDER_LINK_VERSION,
-               dev != nullptr && memoryReady_.load(std::memory_order_acquire) ? 0 : -1,
-               dev != nullptr ? dev->phyId : 0,
-               providerRank_,
-               gvaBase_,
-               size_};
+    if (!PrepareHelloAck(hello.proxyRank, removalGeneration, ack)) {
+        return;
+    }
+    auto *dev = ack.status == 0 ? SelectDevice(hello.proxyPhyId, hello.proxyRank) : nullptr;
+    if (dev != nullptr) {
+        ack.selectedPhyId = dev->phyId;
+    } else {
+        ack.status = -1;
     }
     if (!SendStruct(fd, ack, deadline) || ack.status != 0) {
         BM_LOG_ERROR("RDMA provider HELLO acknowledgement failed, proxyRank=" << hello.proxyRank

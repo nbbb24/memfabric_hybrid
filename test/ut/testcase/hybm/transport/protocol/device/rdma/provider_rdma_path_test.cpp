@@ -58,6 +58,7 @@ std::atomic<uint32_t> waited{0};
 std::atomic<bool> submitOk{true};
 std::atomic<bool> waitOk{true};
 std::atomic<bool> destroyOk{true};
+std::atomic<uint32_t> activePorts{0};
 uint64_t lastLocal = 0;
 uint64_t lastRemote = 0;
 bool lastWrite = false;
@@ -74,11 +75,13 @@ protected:
     // Worker threads call these stubs directly; mockcpp invocation recording is not thread safe.
     std::vector<std::unique_ptr<MOCKCPP_NS::ApiHook>> hooks_;
     aclrtSetDeviceFunc oldSetDevice_{AscendRtApi().pAclrtSetDevice_};
+    raRdevGetPortStatusFunc oldGetPortStatus_{DlHccpApi::gRaRdevGetPortStatus};
 
     void SetUp() override
     {
         GlobalMockObject::reset();
         nextQp = 0;
+        activePorts = 0b11;
         submitted = 0;
         waited = 0;
         submitOk = waitOk = destroyOk = true;
@@ -86,6 +89,11 @@ protected:
             reinterpret_cast<std::vector<uint32_t> (*)()>(&NetworkGetIpAddresses),
             +[]() { return std::vector<uint32_t>{}; });
         AscendRtApi().pAclrtSetDevice_ = +[](int32_t) { return BM_OK; };
+        DlHccpApi::gRaRdevGetPortStatus = +[](void *handle, HccpPortStatus *status) {
+            auto phyId = static_cast<RdmaProviderDevice *>(handle)->phyId;
+            *status = (activePorts & (1U << phyId)) ? HccpPortStatus::ACTIVE : HccpPortStatus::DOWN;
+            return BM_OK;
+        };
         Hook(
             DlHccpApi::RaGetQpStatus, +[](void *, int &status) {
                 status = 1;
@@ -98,6 +106,7 @@ protected:
             reinterpret_cast<bool (*)(RdmaProviderDevice *, uint32_t, uint32_t)>(&RdmaProviderDevice::Open),
             +[](RdmaProviderDevice *device, uint32_t id, uint32_t) {
                 device->userId = device->phyId = id;
+                device->rdmaHandle = device;
                 device->context = std::make_shared<RdmaProviderDeviceContext>();
                 return true;
             });
@@ -162,6 +171,7 @@ protected:
     void TearDown() override
     {
         AscendRtApi().pAclrtSetDevice_ = oldSetDevice_;
+        DlHccpApi::gRaRdevGetPortStatus = oldGetPortStatus_;
         hooks_.clear();
         GlobalMockObject::verify();
         GlobalMockObject::reset();
@@ -191,6 +201,11 @@ protected:
         peer.providerGvaBase = PROXY_GVA;
         ASSERT_EQ(proxy.Prepare(prepare), BM_OK);
         ASSERT_EQ(proxy.ConnectRank(0), BM_OK);
+        RegisterProxyMemory(proxy);
+    }
+
+    void RegisterProxyMemory(RdmaProxyTransportManager &proxy)
+    {
         TransportMemoryRegion region{};
         region.addr = LOCAL_HVA;
         region.size = POOL_SIZE;
@@ -228,6 +243,63 @@ TEST_F(ProviderRdmaPathTest, HandshakeUsesProxyGvaAndReconnectsSameRankTwice)
     EXPECT_EQ(survivor.CloseDevice(), BM_OK);
     server.Stop();
     EXPECT_TRUE(server.CleanupComplete());
+}
+
+TEST_F(ProviderRdmaPathTest, NewHandshakeSkipsDownPortAndRejectsWhenNoActivePort)
+{
+    RdmaProviderControlServer server;
+    StartProvider(server);
+    EXPECT_EQ(server.SelectDevice(0, 1), server.phyToDevice_.at(0));
+    {
+        std::lock_guard<std::mutex> lock(server.mutex_);
+        // Distinct MR keys identify the selected device in the proxy's handshake result.
+        server.phyToDevice_.at(0)->mrInfo.rkey = 31;
+    }
+    RdmaProxyTransportManager survivor;
+    ConnectProxy(server, survivor);
+
+    RdmaProxyTransportManager proxy;
+    TransportOptions options{};
+    options.rankId = 2;
+    options.rankCount = 4;
+    options.deviceId = 0;
+    ASSERT_EQ(proxy.OpenDevice(options), BM_OK);
+    HybmTransPrepareOptions prepare;
+    prepare.options[0] = survivor.preparedProviders_.at(0);
+    ASSERT_EQ(proxy.Prepare(prepare), BM_OK);
+
+    activePorts = 0;
+    auto previousQps = nextQp.load();
+    EXPECT_EQ(proxy.ConnectRank(0), BM_ERROR);
+    EXPECT_EQ(nextQp.load(), previousQps);
+
+    activePorts = 0b10;
+    ASSERT_EQ(proxy.ConnectRank(0), BM_OK);
+    EXPECT_EQ(proxy.links_.at(0).rkey, server.phyToDevice_.at(1)->mrInfo.rkey);
+    ASSERT_NO_FATAL_FAILURE(RegisterProxyMemory(proxy));
+    EXPECT_EQ(proxy.WriteRemote(0, LOCAL_HVA, PROXY_GVA, 8), BM_OK);
+    EXPECT_TRUE(lastWrite);
+    EXPECT_EQ(proxy.ReadRemote(0, LOCAL_HVA, PROXY_GVA, 8), BM_OK);
+    EXPECT_FALSE(lastWrite);
+    EXPECT_EQ(survivor.WriteRemote(0, LOCAL_HVA, PROXY_GVA, 8), BM_OK);
+}
+
+TEST_F(ProviderRdmaPathTest, PortQueryFailureSkipsOnlyTheAffectedDevice)
+{
+    RdmaProviderControlServer server;
+    StartProvider(server);
+    DlHccpApi::gRaRdevGetPortStatus = +[](void *handle, HccpPortStatus *status) {
+        if (static_cast<RdmaProviderDevice *>(handle)->phyId == 0) {
+            return BM_ERROR;
+        }
+        *status = (activePorts & (1U << 1)) ? HccpPortStatus::ACTIVE : HccpPortStatus::DOWN;
+        return BM_OK;
+    };
+    EXPECT_EQ(server.SelectDevice(0, 2), server.phyToDevice_.at(1));
+    activePorts = 0;
+    EXPECT_EQ(server.SelectDevice(0, 2), nullptr);
+    DlHccpApi::gRaRdevGetPortStatus = nullptr;
+    EXPECT_EQ(server.SelectDevice(0, 2), nullptr);
 }
 
 TEST_F(ProviderRdmaPathTest, AsyncAndBatchTransfersWaitOncePerSubmissionGroup)

@@ -33,6 +33,7 @@ const char *DlHccpApi::gRaLibName = "libra.so";
 const char *DlHccpApi::gTsdLibName = "libtsdclient.so";
 
 raRdevGetHandleFunc DlHccpApi::gRaRdevGetHandle;
+raRdevGetPortStatusFunc DlHccpApi::gRaRdevGetPortStatus;
 raInitFunc DlHccpApi::gRaInit;
 raDeinitFunc DlHccpApi::gRaDeinit;
 raRdevDeinitFunc DlHccpApi::gRaRdevDeinit;
@@ -66,6 +67,17 @@ raGetNotifyMrInfoFunc DlHccpApi::gRaGetNotifyMrInfo;
 raSetQpAttrQosFunc DlHccpApi::gRaSetQpAttrQos;
 
 tsdOpenFunc DlHccpApi::gTsdOpen;
+
+void DlHccpApi::LoadProviderSymbols()
+{
+    // These capabilities are checked by provider operations, not by legacy transport initialization.
+    DL_LOAD_SYM_ALT_OPTIONAL(gRaRdevGetPortStatus, raRdevGetPortStatusFunc, raHandle, "ra_rdev_get_port_status",
+                             "RaRdevGetPortStatus");
+    DL_LOAD_SYM_ALT_OPTIONAL(gRaGetQpAttr, raGetQpAttrFunc, raHandle, "ra_get_qp_attr", "RaGetQpAttr");
+    DL_LOAD_SYM_ALT_OPTIONAL(gRaTypicalQpModify, raTypicalQpModifyFunc, raHandle, "ra_typical_qp_modify",
+                             "RaTypicalQpModify");
+    DL_LOAD_SYM_ALT_OPTIONAL(gRaTypicalSendWr, raTypicalSendWrFunc, raHandle, "ra_typical_send_wr", "RaTypicalSendWr");
+}
 
 Result DlHccpApi::LoadLibrary()
 {
@@ -125,11 +137,7 @@ Result DlHccpApi::LoadLibrary()
     DL_LOAD_SYM_ALT(gRaQpAiCreate, raQpAiCreateFunc, raHandle, "ra_ai_qp_create", "RaAiQpCreate");
     DL_LOAD_SYM_ALT(gRaQpDestroy, raQpDestroyFunc, raHandle, "ra_qp_destroy", "RaQpDestroy");
     DL_LOAD_SYM_ALT(gRaGetQpStatus, raGetQpStatusFunc, raHandle, "ra_get_qp_status", "RaGetQpStatus");
-    // These capabilities are checked by provider operations, not by legacy transport initialization.
-    DL_LOAD_SYM_ALT_OPTIONAL(gRaGetQpAttr, raGetQpAttrFunc, raHandle, "ra_get_qp_attr", "RaGetQpAttr");
-    DL_LOAD_SYM_ALT_OPTIONAL(gRaTypicalQpModify, raTypicalQpModifyFunc, raHandle, "ra_typical_qp_modify",
-                             "RaTypicalQpModify");
-    DL_LOAD_SYM_ALT_OPTIONAL(gRaTypicalSendWr, raTypicalSendWrFunc, raHandle, "ra_typical_send_wr", "RaTypicalSendWr");
+    LoadProviderSymbols();
     DL_LOAD_SYM_ALT(gRaQpConnectAsync, raQpConnectAsyncFunc, raHandle, "ra_qp_connect_async", "RaQpConnectAsync");
     DL_LOAD_SYM_ALT(gRaRegisterMR, raRegisterMrFunc, raHandle, "ra_register_mr", "RaRegisterMr");
     DL_LOAD_SYM_ALT(gRaDeregisterMR, raDeregisterMrFunc, raHandle, "ra_deregister_mr", "RaDeregisterMr");
@@ -154,6 +162,7 @@ void DlHccpApi::CleanupLibrary()
     }
 
     gRaRdevGetHandle = nullptr;
+    gRaRdevGetPortStatus = nullptr;
     gRaInit = nullptr;
     gRaDeinit = nullptr;
     gRaRdevDeinit = nullptr;

@@ -28,6 +28,8 @@ namespace mf {
 namespace transport {
 namespace device {
 
+struct RdmaProviderLinkHelloAck;
+
 class RdmaProviderControlServer : public ProviderService {
 public:
     RdmaProviderControlServer() = default;
@@ -53,6 +55,7 @@ public:
 
 private:
     void AcceptLoop();
+    bool PrepareHelloAck(uint32_t proxyRank, uint64_t removalGeneration, RdmaProviderLinkHelloAck &ack);
     void HandleClient(int fd, uint64_t removalGeneration);
     RdmaProviderDevice *SelectDevice(uint32_t proxyPhyId, uint32_t proxyRank);
     void RemoveDisconnectedClients();

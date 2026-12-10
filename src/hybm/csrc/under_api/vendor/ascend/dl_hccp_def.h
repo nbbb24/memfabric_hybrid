@@ -132,6 +132,8 @@ struct HccpRdevInitInfo {
     bool enabled2mbLite;     /**< true will enable 2MB lite(include 910A & 910B), default is false */
 };
 
+enum class HccpPortStatus { DOWN = 0, ACTIVE = 1 };
+
 /**
  * @ingroup libinit
  * hccp operating environment

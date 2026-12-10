@@ -22,6 +22,7 @@ namespace ock {
 namespace mf {
 
 using raRdevGetHandleFunc = int (*)(uint32_t, void **);
+using raRdevGetPortStatusFunc = int (*)(void *, HccpPortStatus *);
 
 using raGetInterfaceVersionFunc = int (*)(uint32_t, uint32_t, uint32_t *);
 using raInitFunc = int (*)(const HccpRaInitConfig *);
@@ -108,6 +109,16 @@ public:
             return BM_UNDER_API_UNLOAD;
         }
         return gRaRdevInitV2(info, rdev, &rdmaHandle);
+    }
+
+    static bool HasRdevGetPortStatus()
+    {
+        return gRaRdevGetPortStatus != nullptr;
+    }
+
+    static inline int RaRdevGetPortStatus(void *handle, HccpPortStatus &status)
+    {
+        return gRaRdevGetPortStatus == nullptr ? BM_UNDER_API_UNLOAD : gRaRdevGetPortStatus(handle, &status);
     }
 
     static inline int RaRdevGetHandle(uint32_t deviceId, void *&rdmaHandle)
@@ -333,6 +344,7 @@ public:
     static RaSockConnLayout GetSockConnLayout();
 
 private:
+    static void LoadProviderSymbols();
     static inline int RaSocketBatchConnectLegacy(HccpSocketConnectInfo conn[], uint32_t num)
     {
         BM_LOG_INFO("RaSocketBatchConnectLegacy start with num: " << num);
@@ -354,6 +366,7 @@ private:
     static const char *gTsdLibName;
 
     static raRdevGetHandleFunc gRaRdevGetHandle;
+    static raRdevGetPortStatusFunc gRaRdevGetPortStatus;
     static raInitFunc gRaInit;
     static raDeinitFunc gRaDeinit;
     static raRdevDeinitFunc gRaRdevDeinit;
