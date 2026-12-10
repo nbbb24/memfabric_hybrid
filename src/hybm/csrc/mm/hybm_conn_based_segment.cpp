@@ -352,9 +352,8 @@ Result HybmConnBasedSegment::Import(const std::vector<std::string> &allExInfo, v
     BM_ASSERT_LOG_AND_RETURN(entryKinds.size() == allExInfo.size(), "entryKinds must be sized by caller",
                              BM_INVALID_PARAM);
     if (clusterRole_ == HYBM_CLUSTER_ROLE_PROVIDER) {
-        // provider 侧看到的 proxy 导出信息没有可连接端点，统一忽略
         std::fill(entryKinds.begin(), entryKinds.end(), ImportEntryKind::IgnoredProxy);
-        return BM_OK;
+        return ImportProviderPools(infos);
     }
     if (clusterRole_ == HYBM_CLUSTER_ROLE_PROXY) {
         // proxy 侧只把 provider 池条目标记为 ProviderPool，其余（其它 proxy 的导出）忽略
@@ -390,30 +389,48 @@ Result HybmConnBasedSegment::Import(const std::vector<std::string> &allExInfo, v
     return BM_OK;
 }
 
+Result HybmConnBasedSegment::ImportProviderPools(const std::vector<HostExportInfo> &infos) noexcept
+{
+    if ((options_.dataOpType & HYBM_DOP_TYPE_DEVICE_URMA) == 0U) {
+        return BM_OK;
+    }
+    std::unique_lock<std::shared_mutex> lock(mutex_);
+    for (const auto &info : infos) {
+        if (info.memSegType != HYBM_DRAM_PROVIDER || info.rankId == options_.rankId) {
+            continue;
+        }
+        BM_ASSERT_LOG_AND_RETURN(info.rankId < options_.rankCnt && info.gva == GetProviderGvaBase(info.rankId) &&
+                                     info.size != 0U && info.size <= options_.maxSize,
+                                 "invalid provider pool, localRank=" << options_.rankId << " peerRank=" << info.rankId
+                                                                     << " gva=" << VaToStr(info.gva)
+                                                                     << " size=" << info.size,
+                                 BM_INVALID_PARAM);
+        const auto [it, inserted] = importedProviders_.try_emplace(info.rankId, info);
+        BM_ASSERT_LOG_AND_RETURN(inserted || it->second.size == info.size,
+                                 "provider pool size changed, localRank=" << options_.rankId << " peerRank="
+                                                                          << info.rankId << " size=" << info.size,
+                                 BM_INVALID_PARAM);
+    }
+    return BM_OK;
+}
+
 Result HybmConnBasedSegment::Mmap() noexcept
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (clusterRole_ == HYBM_CLUSTER_ROLE_PROVIDER) {
-        imports_.clear();
-        return BM_OK;
-    }
-    if (clusterRole_ == HYBM_CLUSTER_ROLE_PROXY) {
+    if (clusterRole_ != HYBM_CLUSTER_ROLE_DEFAULT) {
         auto &vaMgr = HybmVaManager::GetInstance();
-        for (const auto &item : importedProviders_) {
-            if (item.first == localProviderRank_) {
+        for (const auto &[rank, info] : importedProviders_) {
+            if (rank == localProviderRank_ || mappedGvaMem_.count(info.gva) != 0U) {
                 continue;
             }
-            const auto &info = item.second;
-            AllocatedGvaInfo existing;
-            if (vaMgr.FindAllocatedVaInfo(info.gva, info.size, HVM_GVA, existing)) {
-                const bool sameRange = existing.base.va[HVM_GVA] == info.gva && existing.base.size == info.size;
-                if (sameRange && existing.IsImported()) {
-                    vaMgr.RemoveOneVaInfo(existing.base.va[HVM_GVA]);
-                }
+            const bool onlyGva = clusterRole_ == HYBM_CLUSTER_ROLE_PROVIDER;
+            const auto ret =
+                vaMgr.AddVaInfo({info.gva, 0, 0, info.size, HYBM_MEM_TYPE_HOST}, onlyGva, AddressOwnership::Imported);
+            if (ret != BM_OK) {
+                BM_LOG_ERROR("register remote provider gva failed, rank=" << rank << " gva=" << VaToStr(info.gva)
+                                                                          << " size=" << info.size << " ret=" << ret);
+                return ret;
             }
-            auto ret =
-                vaMgr.AddVaInfo({info.gva, 0, 0, info.size, HYBM_MEM_TYPE_HOST}, false, AddressOwnership::Imported);
-            BM_ASSERT_LOG_AND_RETURN(ret == BM_OK, "register remote provider gva failed, ret = " << ret, ret);
             mappedGvaMem_.insert(info.gva);
         }
         imports_.clear();
@@ -447,6 +464,16 @@ Result HybmConnBasedSegment::Mmap() noexcept
     return 0;
 }
 
+void HybmConnBasedSegment::RemoveProviderGva(uint64_t gva)
+{
+    auto &vaMgr = HybmVaManager::GetInstance();
+    if (clusterRole_ == HYBM_CLUSTER_ROLE_PROVIDER) {
+        vaMgr.RemoveOneVaInfo(gva, 0U, 0U);
+    } else {
+        vaMgr.RemoveOneVaInfo(gva);
+    }
+}
+
 Result HybmConnBasedSegment::Unmap() noexcept
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
@@ -458,7 +485,7 @@ Result HybmConnBasedSegment::Unmap() noexcept
     }
     CloseImportedShmFd();
     for (auto gva : mappedGvaMem_) {
-        HybmVaManager::GetInstance().RemoveOneVaInfo(gva);
+        RemoveProviderGva(gva);
     }
     mappedGvaMem_.clear();
     return 0;
@@ -680,10 +707,7 @@ void *HybmConnBasedSegment::AllocMemory(void *sliceAddr, uint64_t lvOffset, uint
 Result HybmConnBasedSegment::RemoveImported(const std::vector<uint32_t> &ranks) noexcept
 {
     std::unique_lock<std::shared_mutex> lock(mutex_);
-    if (clusterRole_ == HYBM_CLUSTER_ROLE_PROVIDER) {
-        return BM_OK;
-    }
-    if (clusterRole_ == HYBM_CLUSTER_ROLE_PROXY) {
+    if (IsHostCombo()) {
         if (LocalProviderMapped() && std::find(ranks.begin(), ranks.end(), localProviderRank_) != ranks.end()) {
             const auto ret = TeardownLocalProviderShm();
             if (ret != BM_OK) {
@@ -691,12 +715,15 @@ Result HybmConnBasedSegment::RemoveImported(const std::vector<uint32_t> &ranks) 
             }
         }
         for (const auto rank : ranks) {
-            auto it = importedProviders_.find(rank);
-            if (it != importedProviders_.end()) {
-                HybmVaManager::GetInstance().RemoveOneVaInfo(it->second.gva);
-                mappedGvaMem_.erase(it->second.gva);
-                importedProviders_.erase(it);
+            const auto it = importedProviders_.find(rank);
+            if (it == importedProviders_.end()) {
+                continue;
             }
+            const auto gva = it->second.gva;
+            if (mappedGvaMem_.erase(gva) != 0U) {
+                RemoveProviderGva(gva);
+            }
+            importedProviders_.erase(it);
         }
         return BM_OK;
     }

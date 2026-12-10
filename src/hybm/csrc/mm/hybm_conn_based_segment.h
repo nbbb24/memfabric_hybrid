@@ -112,6 +112,8 @@ private:
         ProviderShmFile(const ProviderShmFile &) = delete;
         ProviderShmFile &operator=(const ProviderShmFile &) = delete;
     };
+    Result ImportProviderPools(const std::vector<HostExportInfo> &infos) noexcept;
+    void RemoveProviderGva(uint64_t gva);
     Result PreOpenLocalProviderShm(const std::vector<HostExportInfo> &infos, ProviderShmFile &file) noexcept;
     Result ImportHostProvider(uint32_t index, const HostExportInfo &info, std::vector<ImportEntryKind> &entryKinds,
                               ProviderShmFile &file) noexcept;

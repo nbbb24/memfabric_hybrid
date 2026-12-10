@@ -32,6 +32,7 @@ public:
         return closed_ && device_->CleanupComplete();
     }
     Result RegisterMemoryRegion(const TransportMemoryRegion &mr) override;
+    Result RegisterMappedHostMemory(const TransportMemoryRegion &mr, uint64_t deviceVa);
     Result UnregisterMemoryRegion(uint64_t addr) override;
     bool QueryHasRegistered(uint64_t addr, uint64_t size) override;
     Result QueryMemoryKey(uint64_t addr, TransportMemoryKey &key) override;

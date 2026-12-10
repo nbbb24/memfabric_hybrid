@@ -11,6 +11,9 @@
  */
 
 #include "urma_provider_control_server.h"
+#include "hybm_conn_based_segment.h"
+#include "urma_proxy_transport_manager.h"
+#include <algorithm>
 #include "vendor/vendor_api.h"
 #include "provider_device_context.h"
 #include "hybm_networks_common.h"
@@ -153,6 +156,7 @@ void UrmaProviderControlServer::HandleClient(std::shared_ptr<Session> session, u
     if (ret == BM_OK && hello.type == UrmaProviderMessageType::HELLO && hello.status == BM_OK &&
         hello.protocols == HYBM_DOP_TYPE_DEVICE_URMA && hello.rank < options_.transport.rankCount &&
         hello.rank != rank_) {
+        RemoveEndedSession(hello.rank);
         std::lock_guard<std::mutex> lock(mutex_);
         auto removed = rankRemovalGenerations_.find(hello.rank);
         const bool expired = removed != rankRemovalGenerations_.end() && removalGeneration < removed->second;
@@ -169,12 +173,10 @@ void UrmaProviderControlServer::HandleClient(std::shared_ptr<Session> session, u
             }
             if (!candidates.empty()) {
                 session->rank = hello.rank;
+                session->card = candidates[hello.rank % candidates.size()];
                 for (auto &card : candidates)
                     if (card->GetPhysicalId() == hello.phyId)
                         session->card = card;
-                if (session->card == nullptr) {
-                    session->card = candidates[hello.rank % candidates.size()];
-                }
                 sessions_[hello.rank] = session;
             }
         }
@@ -309,19 +311,57 @@ Result UrmaProviderControlServer::RemoveRanks(const std::vector<uint32_t> &ranks
                 continue;
             }
         }
-        // A disconnected peer cannot acknowledge DRAIN; successful transport cleanup must release its rank.
-        if (UrmaProviderContext::SetCurrentContext(session->card->GetContext()) != BM_OK ||
-            session->card->Transport().RemoveRanks({rank}) != BM_OK) {
-            result = BM_ERROR;
-            continue;
+        const auto ret = ReleaseSession(session);
+        if (ret != BM_OK) {
+            result = ret;
         }
-        shutdown(session->fd, SHUT_RDWR);
-        std::lock_guard<std::mutex> lock(mutex_);
-        auto current = sessions_.find(rank);
-        if (current != sessions_.end() && current->second == session)
-            sessions_.erase(current);
     }
     return result;
+}
+
+void UrmaProviderControlServer::RemoveEndedSession(uint32_t rank)
+{
+    std::shared_ptr<Session> ended;
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = sessions_.find(rank);
+        if (it == sessions_.end() || !it->second->ended) {
+            return;
+        }
+        ended = it->second;
+    }
+    std::lock_guard<std::mutex> removeLock(removeMutex_);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        const auto it = sessions_.find(rank);
+        if (it == sessions_.end() || it->second != ended) {
+            return;
+        }
+    }
+    UrmaProviderContext restore;
+    (void)ReleaseSession(ended);
+}
+
+Result UrmaProviderControlServer::ReleaseSession(const std::shared_ptr<Session> &session)
+{
+    const auto rank = session->rank;
+    auto ret = UrmaProviderContext::SetCurrentContext(session->card->GetContext());
+    if (ret == BM_OK) {
+        ret = session->card->Transport().RemoveRanks({rank});
+    }
+    if (ret != BM_OK) {
+        BM_LOG_ERROR("URMA provider session cleanup failed, providerRank=" << rank_ << " peerRank=" << rank
+                                                                           << " ret=" << ret);
+        return ret;
+    }
+    shutdown(session->fd, SHUT_RDWR);
+    std::lock_guard<std::mutex> lock(mutex_);
+    const auto current = sessions_.find(rank);
+    if (current != sessions_.end() && current->second == session) {
+        sessions_.erase(current);
+    }
+    accepted_.erase(std::remove(accepted_.begin(), accepted_.end(), session), accepted_.end());
+    return BM_OK;
 }
 std::vector<uint32_t> UrmaProviderControlServer::GetConnectedProtocols(uint32_t rankId)
 {
@@ -363,6 +403,148 @@ bool UrmaProviderControlServer::CleanupCards()
     size_ = 0;
     return true;
 }
+Result UrmaProviderControlServer::CheckCopyOptions(hybm_data_copy_direction direction,
+                                                   const UrmaProviderCopyOptions &options) const noexcept
+{
+    BM_ASSERT_LOG_AND_RETURN(direction == HYBM_GLOBAL_HOST_TO_GLOBAL_HOST && options.stream == nullptr &&
+                                 options.flags == 0U,
+                             "URMA provider requires synchronous G2G, rank=" << rank_ << " direction=" << direction
+                                                                             << " flags=" << options.flags,
+                             BM_ERROR);
+    BM_ASSERT_LOG_AND_RETURN(options.peerClient != nullptr, "URMA provider peer client is unavailable, rank=" << rank_,
+                             BM_NOT_CONNECTED);
+    BM_ASSERT_LOG_AND_RETURN(options.segment != nullptr, "URMA provider memory segment is unavailable, rank=" << rank_,
+                             BM_NOT_INITIALIZED);
+    return BM_OK;
+}
+
+Result UrmaProviderControlServer::DataCopy(hybm_copy_params &params, hybm_data_copy_direction direction,
+                                           const UrmaProviderCopyOptions &options) noexcept
+{
+    const auto prepare = CheckCopyOptions(direction, options);
+    if (prepare != BM_OK) {
+        return prepare;
+    }
+
+    auto &client = *options.peerClient;
+    const auto src = reinterpret_cast<uint64_t>(params.src);
+    const auto dst = reinterpret_cast<uint64_t>(params.dest);
+    const auto size = params.dataSize;
+    const auto &segment = *options.segment;
+    const bool write = ContainsAddressRange(gvaBase_, size_, src, size);
+    const auto remote = write ? dst : src;
+    uint32_t peer{};
+    if ((!write && !ContainsAddressRange(gvaBase_, size_, dst, size)) || !segment.FindRemoteRankByVa(remote, peer) ||
+        peer == rank_) {
+        BM_LOG_ERROR("invalid URMA provider copy range, rank=" << rank_ << " src=" << VaToStr(src)
+                                                               << " dst=" << VaToStr(dst) << " size=" << size);
+        return BM_INVALID_PARAM;
+    }
+
+    auto ret = RegisterPeerPool(client);
+    if (ret != BM_OK) {
+        return ret;
+    }
+    const auto local = reinterpret_cast<uint64_t>(hostAddr_) + ((write ? src : dst) - gvaBase_);
+    ret = write ? client.WriteRemote(peer, local, remote, size) : client.ReadRemote(peer, local, remote, size);
+    BM_ASSERT_LOG_AND_RETURN(ret == BM_OK,
+                             "URMA provider copy failed, rank=" << rank_ << " peer=" << peer << " src=" << VaToStr(src)
+                                                                << " dst=" << VaToStr(dst) << " size=" << size
+                                                                << " ret=" << ret,
+                             ret);
+    return BM_OK;
+}
+
+Result UrmaProviderControlServer::BatchDataCopy(hybm_batch_copy_params &params, hybm_data_copy_direction direction,
+                                                const UrmaProviderCopyOptions &options) noexcept
+{
+    const auto prepare = CheckCopyOptions(direction, options);
+    if (prepare != BM_OK) {
+        return prepare;
+    }
+
+    auto &client = *options.peerClient;
+    const auto &segment = *options.segment;
+    const auto providers = segment.GetImportedProviders();
+    constexpr auto limit = HCOMM_BATCH_TRANSFER_MAX_DESC_NUM;
+    std::vector<RankGroupMap> groups((params.batchSize - 1U) / limit + 1U);
+    for (uint32_t i = 0; i < params.batchSize; ++i) {
+        const auto src = reinterpret_cast<uint64_t>(params.sources[i]);
+        const auto dst = reinterpret_cast<uint64_t>(params.destinations[i]);
+        const auto size = params.dataSizes[i];
+        uint32_t peer{};
+        if (!ContainsAddressRange(gvaBase_, size_, src, size) || !segment.FindRemoteRankByVa(dst, peer) ||
+            peer == rank_) {
+            BM_LOG_ERROR("invalid URMA provider copy range, rank=" << rank_ << " index=" << i << " src=" << VaToStr(src)
+                                                                   << " dst=" << VaToStr(dst) << " size=" << size);
+            return BM_INVALID_PARAM;
+        }
+        const auto pool = providers.find(peer);
+        if (pool == providers.end()) {
+            BM_LOG_ERROR("URMA provider peer is not imported, rank=" << rank_ << " peer=" << peer << " index=" << i);
+            return BM_NOT_CONNECTED;
+        }
+        if (!ContainsAddressRange(pool->second.gva, pool->second.size, dst, size)) {
+            BM_LOG_ERROR("invalid URMA provider peer range, rank=" << rank_ << " peer=" << peer << " index=" << i
+                                                                   << " gva=" << VaToStr(dst) << " size=" << size);
+            return BM_INVALID_PARAM;
+        }
+        groups[i / limit][{rank_, peer}].push_back(i % limit);
+    }
+
+    const auto ret = RegisterPeerPool(client);
+    return ret == BM_OK ? SubmitPeerBatch(client, params, groups) : ret;
+}
+
+Result UrmaProviderControlServer::SubmitPeerBatch(UrmaProxyTransportManager &client,
+                                                  const hybm_batch_copy_params &params,
+                                                  const std::vector<RankGroupMap> &groups)
+{
+    for (uint32_t offset = 0; offset < params.batchSize;) {
+        const auto count = std::min(HCOMM_BATCH_TRANSFER_MAX_DESC_NUM, params.batchSize - offset);
+        const hybm_batch_copy_params slice{params.sources + offset, params.destinations + offset,
+                                           params.dataSizes + offset, count};
+        std::vector<uint32_t> local;
+        RankGroupMap unregistered;
+        std::set<uint32_t> ranks;
+        const auto ret = client.TransferRemoteBatchAsync(slice, HYBM_GLOBAL_HOST_TO_GLOBAL_HOST,
+                                                         groups[offset / HCOMM_BATCH_TRANSFER_MAX_DESC_NUM], local,
+                                                         unregistered, ranks);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("URMA provider batch failed, rank=" << rank_ << " offset=" << offset << " count=" << count
+                                                             << " ret=" << ret);
+            return ret;
+        }
+        const auto syncRet = client.SynchronizeRanks(ranks);
+        if (syncRet != BM_OK || !local.empty() || !unregistered.empty()) {
+            BM_LOG_ERROR("URMA provider batch incomplete, rank=" << rank_ << " offset=" << offset << " count=" << count
+                                                                 << " ret=" << syncRet << " local=" << local.size()
+                                                                 << " unregistered groups=" << unregistered.size());
+            return syncRet != BM_OK ? syncRet : BM_INVALID_PARAM;
+        }
+        offset += count;
+    }
+    return BM_OK;
+}
+
+Result UrmaProviderControlServer::RegisterPeerPool(UrmaProxyTransportManager &client) const
+{
+    const auto hostBase = reinterpret_cast<uint64_t>(hostAddr_);
+    if (client.QueryHasRegistered(hostBase, size_)) {
+        return BM_OK;
+    }
+    TransportMemoryRegion mr{};
+    mr.addr = hostBase;
+    mr.size = size_;
+    mr.flags = REG_MR_FLAG_DRAM;
+    const auto ret = client.RegisterMappedHostMemory(mr, cards_.front()->GetMappedHostAddress());
+    if (ret != BM_OK) {
+        BM_LOG_ERROR("URMA provider local pool registration failed, rank=" << rank_ << " host=" << VaToStr(hostBase)
+                                                                           << " size=" << size_ << " ret=" << ret);
+    }
+    return ret;
+}
+
 void UrmaProviderControlServer::Stop()
 {
     UrmaProviderContext restore;
@@ -375,8 +557,12 @@ void UrmaProviderControlServer::Stop()
     auto ranks = GetPeerRanks();
     RemoveRanks(ranks);
     running_ = false;
-    for (const auto &session : accepted_)
-        shutdown(session->fd, SHUT_RDWR);
+    {
+        std::lock_guard<std::mutex> lock(mutex_);
+        for (const auto &session : accepted_) {
+            shutdown(session->fd, SHUT_RDWR);
+        }
+    }
     for (auto &thread : workers_)
         if (thread.joinable())
             thread.join();

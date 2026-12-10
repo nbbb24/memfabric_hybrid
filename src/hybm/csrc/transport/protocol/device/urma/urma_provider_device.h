@@ -41,6 +41,10 @@ public:
     {
         return context_;
     }
+    uint64_t GetMappedHostAddress() const
+    {
+        return reinterpret_cast<uint64_t>(mapped_);
+    }
     bool IsMemoryRegistered() const
     {
         return registered_;

@@ -33,6 +33,7 @@
 #include "rdma_proxy_transport_manager.h"
 #include "provider_service.h"
 #include "urma_provider_control_server.h"
+#include "urma_proxy_transport_manager.h"
 #include "device_urma_transport_manager.h"
 #include "hybm_gva.h"
 #include "hybm_logger.h"
@@ -241,6 +242,15 @@ int32_t MemEntityDefault::UnReserveMemorySpace() noexcept
     }
 
     if (providerServer_ != nullptr) {
+        std::lock_guard<std::mutex> lock(transportMutex_);
+        if (providerPeerClient_ != nullptr) {
+            const auto ret = providerPeerClient_->CloseDevice();
+            if (ret != BM_OK) {
+                BM_LOG_ERROR("provider peer client close failed, rank=" << options_.rankId << " ret=" << ret);
+                return ret;
+            }
+            providerPeerClient_.reset();
+        }
         providerServer_->Stop();
         if (!providerServer_->CleanupComplete()) {
             BM_LOG_ERROR("provider cleanup incomplete before releasing memory, entityId:" << id_);
@@ -926,9 +936,18 @@ int32_t MemEntityDefault::ConnectTransport(const uint32_t *ranks, uint32_t count
         BM_LOG_ERROR("the object is not initialized");
         return BM_NOT_INITIALIZED;
     }
+    if (providerServer_ != nullptr && dramSegment_ != nullptr &&
+        (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_URMA) != 0U) {
+        return ConnectProviderPeers(ranks, count);
+    }
     if (transportManager_ == nullptr || (options_.bmDataOpType & HYBM_DOP_TYPE_AIV_SDMA)) {
         return BM_OK;
     }
+    return ConnectTransportRanks(ranks, count);
+}
+
+Result MemEntityDefault::ConnectTransportRanks(const uint32_t *ranks, uint32_t count)
+{
     auto conn = std::dynamic_pointer_cast<HybmConnBasedSegment>(dramSegment_);
     const auto providers =
         conn != nullptr ? conn->GetImportedProviders() : std::unordered_map<uint32_t, HostExportInfo>{};
@@ -958,6 +977,93 @@ bool MemEntityDefault::CanPrepareTransportPeer(const EntityExportInfo &peer) con
     const bool deviceProxy = options_.clusterRole == HYBM_CLUSTER_ROLE_PROXY &&
                              (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_TRANSPORT_MASK) != 0U;
     return !deviceProxy || peer.phyDevId == LocalPhyDevId();
+}
+
+Result MemEntityDefault::ConnectProviderPeers(const uint32_t *ranks, uint32_t count)
+{
+    transport::HybmTransPrepareOptions prepareOptions;
+    auto ret = PrepareProviderPeerOptions(ranks, count, prepareOptions);
+    if (ret != BM_OK) {
+        return ret;
+    }
+    if (prepareOptions.options.empty()) {
+        return BM_OK;
+    }
+
+    std::lock_guard<std::mutex> lock(transportMutex_);
+    if (providerPeerClient_ == nullptr) {
+        transport::TransportOptions clientOptions{};
+        clientOptions.rankId = options_.rankId;
+        clientOptions.rankCount = options_.rankCount;
+        // The provider binds every visible device. Its outbound client uses the first one.
+        clientOptions.deviceId = 0;
+        clientOptions.protocol = HYBM_DOP_TYPE_DEVICE_URMA;
+        clientOptions.isProxy = true;
+        clientOptions.initialType = options_.bmType;
+        clientOptions.scene = options_.scene;
+        auto client = std::make_shared<transport::device::UrmaProxyTransportManager>();
+        const auto ret = client->OpenDevice(clientOptions);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("provider peer client open failed, rank=" << options_.rankId << " device="
+                                                                   << clientOptions.deviceId << " ret=" << ret);
+            return ret;
+        }
+        providerPeerClient_ = std::move(client);
+    }
+
+    ret = providerPeerClient_->Prepare(prepareOptions);
+    if (ret != BM_OK) {
+        BM_LOG_ERROR("provider peer prepare failed, rank=" << options_.rankId << " ret=" << ret);
+        return ret;
+    }
+    for (const auto &peer : prepareOptions.options) {
+        const auto rank = peer.first;
+        ret = providerPeerClient_->ConnectRank(rank);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("provider peer connect failed, src=" << options_.rankId << " dst=" << rank << " ret=" << ret);
+            const auto cleanup = providerPeerClient_->RemoveRanks({rank});
+            if (cleanup != BM_OK) {
+                BM_LOG_ERROR("provider peer connect cleanup failed, src=" << options_.rankId << " dst=" << rank
+                                                                          << " ret=" << cleanup);
+            }
+            return ret;
+        }
+    }
+    return BM_OK;
+}
+
+Result MemEntityDefault::PrepareProviderPeerOptions(const uint32_t *ranks, uint32_t count,
+                                                    transport::HybmTransPrepareOptions &prepareOptions)
+{
+    const auto conn = std::static_pointer_cast<HybmConnBasedSegment>(dramSegment_);
+    std::lock_guard<std::mutex> lock(importMutex_);
+    for (uint32_t i = 0; i < count; ++i) {
+        const auto rank = ranks[i];
+        if (!conn->HasImportedProvider(rank)) {
+            continue;
+        }
+        const auto peer = importedRanks_.find(rank);
+        if (peer == importedRanks_.end()) {
+            BM_LOG_ERROR("missing peer provider entity, src=" << options_.rankId << " dst=" << rank);
+            return BM_NOT_INITIALIZED;
+        }
+        const auto layers = tagManager_->GetLayersForRank(rank);
+        if (!layers.empty() && std::none_of(layers.begin(), layers.end(), [](auto protocol) {
+                return (protocol & HYBM_DOP_TYPE_DEVICE_URMA) != 0U;
+            })) {
+            continue;
+        }
+        const auto &nic = peer->second.nic;
+        if (nic[0] == '\0') {
+            BM_LOG_ERROR("missing provider control URL, src=" << options_.rankId << " dst=" << rank);
+            return BM_NOT_INITIALIZED;
+        }
+        auto &prepare = prepareOptions.options[rank];
+        prepare.isProvider = true;
+        prepare.providerControlUrl.assign(nic, strnlen(nic, sizeof(nic)));
+        prepare.providerGvaBase = conn->GetProviderGvaBase(rank);
+    }
+    return BM_OK;
 }
 
 int32_t MemEntityDefault::ImportForTransportManager()
@@ -1126,11 +1232,20 @@ int32_t MemEntityDefault::Mmap() noexcept
     return BM_OK;
 }
 
+bool MemEntityDefault::IsImportedProvider(uint32_t rank) const noexcept
+{
+    return providerServer_ != nullptr && dramSegment_ != nullptr &&
+           std::static_pointer_cast<HybmConnBasedSegment>(dramSegment_)->HasImportedProvider(rank);
+}
+
 int32_t MemEntityDefault::UnmapRank(uint32_t rankId) noexcept
 {
     if (!initialized_) {
         BM_LOG_ERROR("the object is not initialized");
         return BM_NOT_INITIALIZED;
+    }
+    if (IsImportedProvider(rankId)) {
+        return RemoveImported({rankId});
     }
     if (transportManager_ != nullptr) {
         std::vector<uint32_t> ranks = {rankId};
@@ -1162,6 +1277,20 @@ int32_t MemEntityDefault::UnmapRank(uint32_t rankId) noexcept
     return BM_OK;
 }
 
+Result MemEntityDefault::RemoveProviderRanks(const std::vector<uint32_t> &ranks)
+{
+    std::lock_guard<std::mutex> lock(transportMutex_);
+    if (providerPeerClient_ != nullptr) {
+        const auto ret = providerPeerClient_->RemoveRanks(ranks);
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("provider peer removal failed, rank=" << options_.rankId << " count=" << ranks.size()
+                                                               << " ret=" << ret);
+            return ret;
+        }
+    }
+    return providerServer_->RemoveRanks(ranks);
+}
+
 int32_t MemEntityDefault::RemoveImported(const std::vector<uint32_t> &ranks) noexcept
 {
     if (!initialized_) {
@@ -1170,7 +1299,7 @@ int32_t MemEntityDefault::RemoveImported(const std::vector<uint32_t> &ranks) noe
     }
 
     if (providerServer_ != nullptr) {
-        const auto ret = providerServer_->RemoveRanks(ranks);
+        const auto ret = RemoveProviderRanks(ranks);
         if (ret != BM_OK) {
             return ret;
         }
@@ -1275,6 +1404,19 @@ int32_t MemEntityDefault::RemoveAllImported() noexcept
     return firstError;
 }
 
+transport::device::UrmaProviderControlServer *MemEntityDefault::GetUrmaProvider() const noexcept
+{
+    return (options_.bmDataOpType & HYBM_DOP_TYPE_DEVICE_URMA) != 0U
+               ? static_cast<transport::device::UrmaProviderControlServer *>(providerServer_.get())
+               : nullptr;
+}
+
+transport::device::UrmaProviderCopyOptions MemEntityDefault::ProviderCopyOptions(void *stream,
+                                                                                 uint32_t flags) const noexcept
+{
+    return {static_cast<const HybmConnBasedSegment *>(dramSegment_.get()), providerPeerClient_.get(), stream, flags};
+}
+
 int32_t MemEntityDefault::CopyData(hybm_copy_params &params, hybm_data_copy_direction direction, void *stream,
                                    uint32_t flags) noexcept
 {
@@ -1284,6 +1426,11 @@ int32_t MemEntityDefault::CopyData(hybm_copy_params &params, hybm_data_copy_dire
     }
     auto ret = SetThreadAclDevice();
     BM_ASSERT_LOG_AND_RETURN(ret == BM_OK, "ret = " << ret, BM_ERROR);
+
+    if (auto *provider = GetUrmaProvider()) {
+        std::lock_guard<std::mutex> lock(transportMutex_);
+        return provider->DataCopy(params, direction, ProviderCopyOptions(stream, flags));
+    }
 
     ret = BM_OK;
     std::pair<uint32_t, uint32_t> p2pInfo;
@@ -1327,6 +1474,11 @@ int32_t MemEntityDefault::BatchCopyData(hybm_batch_copy_params &params, hybm_dat
     }
     auto ret = SetThreadAclDevice();
     BM_ASSERT_LOG_AND_RETURN(ret == BM_OK, "ret = " << ret, BM_ERROR);
+
+    if (auto *provider = GetUrmaProvider()) {
+        std::lock_guard<std::mutex> lock(transportMutex_);
+        return provider->BatchDataCopy(params, direction, ProviderCopyOptions(stream, flags));
+    }
 
     ret = BM_ERROR;
     if (dataOperator_ == nullptr) {
@@ -1397,19 +1549,15 @@ int32_t MemEntityDefault::BatchCopyData(hybm_batch_copy_params &params, hybm_dat
                                              << direction << ", localGroups=" << localOptions.groupMap.size()
                                              << ", remoteGroups=" << remoteOptions.groupMap.size());
     TP_TRACE_BEGIN(TP_HYBM_BATCH_DISPATCH_DATA_OP);
-    if (!localOptions.groupMap.empty()) {
-        ret = dataOperator_->BatchDataCopy(params, direction, localOptions);
-        if (ret != BM_OK) {
-            TP_TRACE_END(TP_HYBM_BATCH_DISPATCH_DATA_OP, ret);
-            BM_LOG_ERROR("local batch data copy failed, ret: " << ret);
-            return ret;
+    for (const auto &[scope, options] :
+         {std::make_pair("local", &localOptions), std::make_pair("remote", &remoteOptions)}) {
+        if (options->groupMap.empty()) {
+            continue;
         }
-    }
-    if (!remoteOptions.groupMap.empty()) {
-        ret = dataOperator_->BatchDataCopy(params, direction, remoteOptions);
+        ret = dataOperator_->BatchDataCopy(params, direction, *options);
         if (ret != BM_OK) {
             TP_TRACE_END(TP_HYBM_BATCH_DISPATCH_DATA_OP, ret);
-            BM_LOG_ERROR("remote batch data copy failed, ret: " << ret);
+            BM_LOG_ERROR(scope << " batch data copy failed, ret: " << ret);
             return ret;
         }
     }
@@ -1973,13 +2121,47 @@ bool MemEntityDefault::SdmaReaches(uint32_t remoteRank) const noexcept
     return false;
 }
 
+void MemEntityDefault::QueryProviderLinkStates(std::vector<std::pair<uint32_t, bool>> &states) const
+{
+    const auto conn = std::static_pointer_cast<HybmConnBasedSegment>(dramSegment_);
+    const auto providers =
+        conn != nullptr ? conn->GetImportedProviders() : std::unordered_map<uint32_t, HostExportInfo>{};
+    {
+        std::lock_guard<std::mutex> lock(transportMutex_);
+        for (const auto &peer : providers) {
+            const auto rank = peer.first;
+            const bool connected =
+                providerPeerClient_ != nullptr && !providerPeerClient_->GetConnectedProtocols(rank).empty();
+            states.emplace_back(rank, connected);
+        }
+    }
+    for (auto rank : providerServer_->GetPeerRanks()) {
+        if (providers.count(rank) == 0) {
+            states.emplace_back(rank, !providerServer_->GetConnectedProtocols(rank).empty());
+        }
+    }
+}
+
+hybm_data_op_type MemEntityDefault::ProviderReachTypes(uint32_t remoteRank) const
+{
+    if (IsImportedProvider(remoteRank)) {
+        std::lock_guard<std::mutex> lock(transportMutex_);
+        const bool connected =
+            providerPeerClient_ != nullptr && !providerPeerClient_->GetConnectedProtocols(remoteRank).empty();
+        return connected ? HYBM_DOP_TYPE_DEVICE_URMA : HYBM_DOP_TYPE_DEFAULT;
+    }
+
+    uint32_t reachable = 0U;
+    for (auto protocol : providerServer_->GetConnectedProtocols(remoteRank)) {
+        reachable |= protocol;
+    }
+    return static_cast<hybm_data_op_type>(reachable);
+}
+
 bool MemEntityDefault::QueryDataLinkStates(std::vector<std::pair<uint32_t, bool>> &states) const
 {
     if (providerServer_ != nullptr) {
-        const auto peers = providerServer_->GetPeerRanks();
-        for (auto rank : peers) {
-            states.emplace_back(rank, !providerServer_->GetConnectedProtocols(rank).empty());
-        }
+        QueryProviderLinkStates(states);
         return true;
     }
     const auto conn = std::dynamic_pointer_cast<HybmConnBasedSegment>(dramSegment_);
@@ -2007,12 +2189,7 @@ bool MemEntityDefault::QueryDataLinkStates(std::vector<std::pair<uint32_t, bool>
 hybm_data_op_type MemEntityDefault::CanReachDataOperators(uint32_t remoteRank) const noexcept
 {
     if (providerServer_ != nullptr) {
-        const auto protocols = providerServer_->GetConnectedProtocols(remoteRank);
-        uint32_t reachable = 0U;
-        for (auto protocol : protocols) {
-            reachable |= protocol;
-        }
-        return static_cast<hybm_data_op_type>(reachable);
+        return ProviderReachTypes(remoteRank);
     }
     auto conn = std::dynamic_pointer_cast<HybmConnBasedSegment>(dramSegment_);
     if (conn != nullptr && conn->IsHostProxy()) {
@@ -2077,12 +2254,45 @@ int32_t MemEntityDefault::SetThreadAclDevice()
     return BM_OK;
 }
 
+bool MemEntityDefault::ReleaseProviderTransport()
+{
+    if (providerPeerClient_ != nullptr) {
+        const auto ret = providerPeerClient_->CloseDevice();
+        if (ret != BM_OK) {
+            BM_LOG_ERROR("provider peer client close failed, retaining source pool, rank=" << options_.rankId
+                                                                                           << " ret=" << ret);
+            RetainUnreleasedTransport({std::move(providerServer_),
+                                       std::move(dramSegment_),
+                                       std::move(providerPeerClient_),
+                                       nullptr,
+                                       nullptr,
+                                       {}});
+            return false;
+        }
+        providerPeerClient_.reset();
+    }
+    if (providerServer_ != nullptr) {
+        providerServer_->Stop();
+        if (!providerServer_->CleanupComplete()) {
+            BM_LOG_ERROR("provider cleanup incomplete, retaining registered backing");
+            RetainUnreleasedTransport(
+                {std::move(providerServer_), std::move(dramSegment_), nullptr, nullptr, nullptr, {}});
+        }
+        providerServer_.reset();
+    }
+    return true;
+}
+
 void MemEntityDefault::ReleaseResources()
 {
     const bool standaloneTransport =
         (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U &&
         (options_.bmDataOpType & (HYBM_DOP_TYPE_DEVICE_URMA | HYBM_DOP_TYPE_HOST_RDMA)) != 0U;
     if (!initialized_ && !standaloneTransport) {
+        return;
+    }
+    if (!ReleaseProviderTransport()) {
+        initialized_ = false;
         return;
     }
     const bool proxyMode = (options_.bmDataOpType & HYBM_DOP_TYPE_HOST_SHM) != 0U && transportManager_ != nullptr;
@@ -2098,15 +2308,6 @@ void MemEntityDefault::ReleaseResources()
         }
     }
     dataOperator_.reset();
-    if (providerServer_ != nullptr) {
-        providerServer_->Stop();
-        if (!providerServer_->CleanupComplete()) {
-            BM_LOG_ERROR("provider cleanup incomplete, retaining registered backing");
-            RetainUnreleasedTransport(
-                {std::move(providerServer_), std::move(dramSegment_), nullptr, nullptr, nullptr, {}});
-        }
-        providerServer_.reset();
-    }
     if (!proxyMode && transportManager_ != nullptr) {
         transportManager_->CloseDevice();
     }

@@ -12,6 +12,7 @@
 
 #include "urma_proxy_transport_manager.h"
 #include "hybm_common_include.h"
+#include "hybm_va_manager.h"
 #include "vendor/vendor_api.h"
 #include "provider_device_context.h"
 #include <sys/socket.h>
@@ -125,6 +126,17 @@ Result UrmaProxyTransportManager::RegisterMemoryRegion(const TransportMemoryRegi
     UrmaProviderContext context(device_->GetContext());
     return context.Valid() ? device_->Transport().RegisterMemoryRegion(mr) : BM_ERROR;
 }
+Result UrmaProxyTransportManager::RegisterMappedHostMemory(const TransportMemoryRegion &mr, uint64_t deviceVa)
+{
+    UrmaProviderContext context(device_->GetContext());
+    if (!context.Valid()) {
+        BM_LOG_ERROR("URMA provider source registration context activation failed, rank=" << options_.rankId
+                                                                                          << " memory=" << mr);
+        return BM_ERROR;
+    }
+    return device_->Transport().RegisterMappedHostMemory(mr, deviceVa);
+}
+
 Result UrmaProxyTransportManager::UnregisterMemoryRegion(uint64_t addr)
 {
     UrmaProviderContext context(device_->GetContext());

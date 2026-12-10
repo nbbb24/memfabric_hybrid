@@ -209,6 +209,45 @@ TEST_F(HybmConnBasedSegmentTest, FixedAddressCanBeRetriedAfterMmapConflict)
     EXPECT_EQ(segment.UnReserveMemorySpace(), BM_OK);
 }
 
+TEST_F(HybmConnBasedSegmentTest, RemoteProviderVaRegistrationFollowsImportLifetime)
+{
+    constexpr uint32_t localRank = 1U;
+    constexpr uint32_t peerRank = 0U;
+    constexpr uint64_t poolBase = 0x100000000ULL;
+    auto options = MakeOptions(2U, localRank);
+    options.enable56BitsGva = true;
+    options.dataOpType = static_cast<hybm_data_op_type>(HYBM_DOP_TYPE_HOST_SHM | HYBM_DOP_TYPE_DEVICE_URMA);
+    HybmConnBasedSegment segment(options, 0U);
+    segment.clusterRole_ = HYBM_CLUSTER_ROLE_PROVIDER;
+    segment.globalVirtualAddress_ = reinterpret_cast<uint8_t *>(poolBase);
+
+    HostExportInfo info{};
+    info.memSegType = HYBM_DRAM_PROVIDER;
+    info.rankId = peerRank;
+    info.gva = poolBase;
+    info.size = options.maxSize;
+    std::string desc;
+    ASSERT_EQ(LiteralExInfoTranslater<HostExportInfo>{}.Serialize(info, desc), BM_OK);
+    std::vector<ImportEntryKind> kinds(1U, ImportEntryKind::IgnoredProxy);
+    auto &vaMgr = HybmVaManager::GetInstance();
+
+    ASSERT_EQ(segment.Import({desc}, nullptr, 0U, kinds), BM_OK);
+    EXPECT_EQ(vaMgr.TransformVa(poolBase, HVM_GVA, HVM_HVA), HVM_INVALID_VA);
+    ASSERT_EQ(segment.Mmap(), BM_OK);
+    ASSERT_EQ(segment.Import({desc}, nullptr, 0U, kinds), BM_OK);
+    ASSERT_EQ(segment.Mmap(), BM_OK);
+    EXPECT_EQ(vaMgr.ClassifyAddressMask(poolBase), HybmVaManager::BIT_GLOBAL_HOST);
+    EXPECT_EQ(vaMgr.TransformVa(poolBase, HVM_GVA, HVM_HVA), 0U);
+    EXPECT_EQ(vaMgr.TransformVa(poolBase, HVM_GVA, HVM_DVA), 0U);
+
+    ASSERT_EQ(segment.RemoveImported({peerRank}), BM_OK);
+    EXPECT_EQ(vaMgr.TransformVa(poolBase, HVM_GVA, HVM_HVA), HVM_INVALID_VA);
+    ASSERT_EQ(segment.Import({desc}, nullptr, 0U, kinds), BM_OK);
+    ASSERT_EQ(segment.Mmap(), BM_OK);
+    ASSERT_EQ(segment.Unmap(), BM_OK);
+    EXPECT_EQ(vaMgr.TransformVa(poolBase, HVM_GVA, HVM_HVA), HVM_INVALID_VA);
+}
+
 TEST_F(HybmConnBasedSegmentTest, FailedProviderImportPreservesReservedWindow)
 {
     HybmConnBasedSegment segment(MakeOptions(1U, 0U), 0);

@@ -288,6 +288,28 @@ TEST_F(ProviderUrmaPathTest, SameRankRejoinsTwiceWithoutDrainingSurvivingRank)
     }
 }
 
+TEST_F(ProviderUrmaPathTest, ReconnectsAfterPeerControlSocketCloses)
+{
+    constexpr uint32_t providerRank = 0U;
+    constexpr uint32_t peerRank = 1U;
+    UrmaProviderControlServer server;
+    StartProvider(server);
+    UrmaProxyTransportManager proxy;
+    PrepareProxy(server, proxy, peerRank);
+    ASSERT_EQ(proxy.ConnectRank(providerRank), BM_OK);
+
+    ASSERT_EQ(shutdown(proxy.links_.at(providerRank)->fd, SHUT_RDWR), 0);
+    ASSERT_TRUE(Await([&] {
+        std::lock_guard<std::mutex> lock(server.mutex_);
+        const auto old = server.sessions_.find(peerRank);
+        return old != server.sessions_.end() && old->second->ended;
+    }));
+    ASSERT_EQ(proxy.CloseDevice(), BM_OK);
+    PrepareProxy(server, proxy, peerRank);
+    ASSERT_EQ(proxy.ConnectRank(providerRank), BM_OK);
+    EXPECT_TRUE(Await([&] { return !server.GetConnectedProtocols(peerRank).empty(); }));
+}
+
 TEST_F(ProviderUrmaPathTest, IncompatibleEndpointAndMalformedPoolOfferNeverExposeLink)
 {
     for (bool mismatch : {true, false}) {

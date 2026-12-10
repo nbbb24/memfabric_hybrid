@@ -30,6 +30,9 @@ class HybmConnBasedSegment;
 namespace transport {
 namespace device {
 class ProviderService;
+class UrmaProviderControlServer;
+struct UrmaProviderCopyOptions;
+class UrmaProxyTransportManager;
 } // namespace device
 } // namespace transport
 struct EntityExportInfo {
@@ -129,6 +132,17 @@ private:
     Result InitDramSegment();
     Result InitTransManager();
     Result InitDataOperator();
+    Result ConnectProviderPeers(const uint32_t *ranks, uint32_t count);
+    Result ConnectTransportRanks(const uint32_t *ranks, uint32_t count);
+    Result PrepareProviderPeerOptions(const uint32_t *ranks, uint32_t count,
+                                      transport::HybmTransPrepareOptions &prepareOptions);
+    bool IsImportedProvider(uint32_t rank) const noexcept;
+    Result RemoveProviderRanks(const std::vector<uint32_t> &ranks);
+    void QueryProviderLinkStates(std::vector<std::pair<uint32_t, bool>> &states) const;
+    hybm_data_op_type ProviderReachTypes(uint32_t remoteRank) const;
+    bool ReleaseProviderTransport();
+    transport::device::UrmaProviderControlServer *GetUrmaProvider() const noexcept;
+    transport::device::UrmaProviderCopyOptions ProviderCopyOptions(void *stream, uint32_t flags) const noexcept;
     Result InitTagManager();
     Result RetainHostMemory(const void *address, uint64_t size) noexcept;
 
@@ -157,10 +171,11 @@ private:
     std::shared_ptr<DataOperator> dataOperator_;
     bool localShmUrmaEnabled_{false};
     bool transportPrepared_{false};
-    std::mutex transportMutex_;
+    mutable std::mutex transportMutex_;
     std::mutex importMutex_;
     transport::TransManagerPtr transportManager_;
     std::shared_ptr<transport::device::ProviderService> providerServer_;
+    std::shared_ptr<transport::device::UrmaProxyTransportManager> providerPeerClient_;
     std::unordered_map<uint32_t, EntityExportInfo> importedRanks_;
     std::unordered_map<uint32_t, std::set<transport::TransportMemoryKey>> importedMemories_;
     HybmEntityTagInfoPtr tagManager_;
